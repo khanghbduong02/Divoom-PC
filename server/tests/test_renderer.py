@@ -52,6 +52,31 @@ def test_bar_fills_proportionally() -> None:
     assert full.getpixel((120, 68)) == (255, 255, 255)
 
 
+def test_gauge_sweeps_with_the_value() -> None:
+    layer = Layer.metric_layer(
+        "cpu_percent",
+        widget="gauge",
+        x=0,
+        y=0,
+        w=128,
+        h=128,
+        color="#FFFFFF",
+        track_color="#404040",
+    )
+    panel = Panel(background=Background(color="#000000"), layers=[layer])
+    empty = render_panel(panel, {"cpu_percent": 0})
+    full = render_panel(panel, {"cpu_percent": 100})
+
+    def pixels(image: Image.Image) -> dict[tuple[int, int, int], int]:
+        return {(color): count for count, color in image.getcolors(maxcolors=1 << 20) or []}
+
+    empty_pixels = pixels(empty)
+    full_pixels = pixels(full)
+    # The unfilled track is always visible; the white sweep only grows.
+    assert empty_pixels.get((64, 64, 64), 0) > 100
+    assert full_pixels.get((255, 255, 255), 0) > empty_pixels.get((255, 255, 255), 0)
+
+
 def test_clock_layer_uses_current_time() -> None:
     layer = Layer(kind="text", source="clock", x=4, y=4, w=120, h=30, scale=3, color="#FFAA00")
     panel = Panel(background=Background(color="#000000"), layers=[layer])

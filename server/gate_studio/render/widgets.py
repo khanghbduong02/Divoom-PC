@@ -1,4 +1,4 @@
-"""Widget painters: big number and horizontal bar, plus text/clock/date."""
+"""Widget painters: number, bar, gauge and line, plus text/clock/date."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from . import font
 
 MISSING = "--"
 MAX_TEXT_SCALE = 8
+#: A gauge sweeps 270° clockwise, starting at the lower-left and ending
+#: at the lower-right, which leaves room for the value above the gap.
+GAUGE_START = 135.0
+GAUGE_SWEEP = 270.0
 
 
 def format_value(value: float | None, layer: Layer, temperature_unit: str = "c") -> str:
@@ -81,6 +85,56 @@ def draw_bar(draw: ImageDraw.ImageDraw, layer: Layer, value: float | None) -> No
     draw.rectangle(
         (box[0], box[1], box[0] + filled - 1, box[3]),
         fill=layer.color,
+    )
+
+
+def draw_gauge(
+    draw: ImageDraw.ImageDraw,
+    layer: Layer,
+    value: float | None,
+    temperature_unit: str = "c",
+) -> None:
+    """Dial gauge: a 270° track, a proportional sweep and the value inside."""
+    if layer.w <= 2 or layer.h <= 2:
+        return
+    size = min(layer.w, layer.h)
+    pad = max(1, round(size * 0.04))
+    radius = size / 2 - pad
+    if radius < 4:
+        return
+    cx = layer.x + layer.w / 2
+    cy = layer.y + layer.h / 2
+    box = (cx - radius, cy - radius, cx + radius, cy + radius)
+    stroke = max(3, round(radius * 0.28))
+    draw.arc(
+        box, GAUGE_START, GAUGE_START + GAUGE_SWEEP, fill=layer.track_color, width=stroke
+    )
+
+    span = float(layer.max_value) - float(layer.min_value)
+    ratio = 0.0 if value is None or span == 0 else (float(value) - float(layer.min_value)) / span
+    ratio = max(0.0, min(1.0, ratio))
+    if ratio > 0:
+        draw.arc(
+            box,
+            GAUGE_START,
+            GAUGE_START + GAUGE_SWEEP * ratio,
+            fill=layer.color,
+            width=stroke,
+        )
+
+    text = format_value(value, layer, temperature_unit)
+    inner = max(4.0, radius - stroke)
+    max_width = max(4, round(inner * 1.8))
+    max_height = max(4, round(inner * 1.1))
+    scale = font.fit_scale(text, max_width, MAX_TEXT_SCALE, max_height)
+    width = font.text_width(text, scale)
+    height = font.text_height(scale)
+    font.draw_text(
+        draw,
+        (round(cx - width / 2), round(cy - height / 2)),
+        text,
+        scale,
+        layer.color,
     )
 
 

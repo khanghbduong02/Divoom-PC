@@ -22,6 +22,7 @@ function label(layer: Layer): string {
   }
   const meta = metricMeta(layer.metric);
   if (layer.widget === "bar") return `${meta.label} bar`;
+  if (layer.widget === "gauge") return `${meta.label} gauge`;
   if (layer.widget === "line") return `${meta.label} graph`;
   return meta.label;
 }

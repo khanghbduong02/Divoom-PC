@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -154,9 +155,10 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(update.subprocess, "Popen", fake_popen)
     script = update.launch_updater(
-        new, current_exe=target, restart_args=[], data_dir=tmp_path
+        new, current_exe=target, restart_args=["--silent", "--restarted"], data_dir=tmp_path
     )
     text = script.read_text(encoding="utf-8-sig")
+    assert "$restartArgs = @('--silent', '--restarted')" in text
     assert "Clear-PyInstallerEnvironment" in text
     assert "_PYI_APPLICATION_HOME_DIR" in text
     assert "_PYI_PARENT_PROCESS_LEVEL" in text
@@ -165,6 +167,18 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
     # readiness, so the app timed out and stayed open after downloading.
     assert f"$log = '{tmp_path / 'apply-update.log'}'" in text
     assert f"$ready = '{tmp_path / 'apply-update.ready'}'" in text
+
+
+def test_restart_args_reopen_the_editor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(update.sys, "argv", ["GateThemeStudio.exe", "--silent"])
+    args = update._restart_args()
+    assert "--silent" in args
+    assert args.count("--restarted") == 1
+
+    # A restart never stacks duplicate flags, even from an already
+    # restarted process.
+    monkeypatch.setattr(update.sys, "argv", ["GateThemeStudio.exe", "--restarted"])
+    assert update._restart_args().count("--restarted") == 1
 
 
 def test_download_rejects_a_bad_checksum(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,3 +217,32 @@ def test_download_rejects_a_bad_checksum(tmp_path: Path, monkeypatch: pytest.Mon
         update.download_update(info, tmp_path, client=DownloadClient())  # type: ignore[arg-type]
 
     assert not list(tmp_path.glob("*.exe"))
+
+
+def write_helper_log(data_dir: Path, stamp: datetime) -> Path:
+    """Write the tail of a helper log in the format PowerShell produces."""
+    log = data_dir / "updates" / "apply-update.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        f"{stamp.isoformat()} helper started; target=C:\\Apps\\GateThemeStudio.exe\n"
+        f"{stamp.isoformat()} replacement complete\n"
+        f"{stamp.isoformat()} new process started\n",
+        encoding="utf-8",
+    )
+    return log
+
+
+def test_restarted_by_updater_detects_a_fresh_restart(tmp_path: Path) -> None:
+    write_helper_log(tmp_path, datetime.now(timezone.utc))
+
+    assert update.restarted_by_updater(tmp_path) is True
+
+
+def test_restarted_by_updater_ignores_an_old_restart(tmp_path: Path) -> None:
+    write_helper_log(tmp_path, datetime.now(timezone.utc) - timedelta(hours=3))
+
+    assert update.restarted_by_updater(tmp_path) is False
+
+
+def test_restarted_by_updater_without_helper_log(tmp_path: Path) -> None:
+    assert update.restarted_by_updater(tmp_path) is False

@@ -24,7 +24,7 @@ from .config import ConfigStore
 from .device import discover_cloud
 from .device.errors import DeviceError
 from .sensor_setup import ensure_sensor_helper
-from .update import recover_from_failed_update
+from .update import recover_from_failed_update, restarted_by_updater
 
 log = logging.getLogger("gate_studio")
 
@@ -53,6 +53,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-discovery", action="store_true", help="skip the startup LAN discovery")
     parser.add_argument(
         "--no-autostart", action="store_true", help="do not register at login (used by smoke tests)"
+    )
+    parser.add_argument(
+        "--restarted",
+        action="store_true",
+        help="started by the updater; reopen the editor even with --silent",
     )
     return parser.parse_args(argv)
 
@@ -217,10 +222,22 @@ def main(argv: list[str] | None = None) -> None:
     host = args.host or ("0.0.0.0" if bind_lan else "127.0.0.1")
     url = f"http://localhost:{args.port}/?token={quote(token)}"
 
+    # An update restart is interactive even when the old process was started
+    # at login with --silent: the user just clicked Update & restart, so bring
+    # the editor back instead of leaving an invisible background process.
+    # Older builds do not pass --restarted; their helper's fresh log entry is
+    # what identifies this launch as the restart in that case.
+    update_restart = restarted_by_updater(store.data_dir)
+    open_editor = not args.no_browser and (
+        args.restarted or not args.silent or update_restart
+    )
+    if update_restart and args.silent:
+        log.info("restart from an update detected; reopening the editor")
+
     status, _version = wait_for_agent(args.port, token)
     if status == "ours":
         print("Gate Theme Studio is already running — opening the editor.")
-        if not (args.no_browser or args.silent):
+        if open_editor:
             webbrowser.open(url)
         return
     if status == "other":
@@ -291,7 +308,7 @@ def main(argv: list[str] | None = None) -> None:
 
         threading.Thread(target=_announce, name="startup-discovery", daemon=True).start()
 
-    if not (args.no_browser or args.silent):
+    if open_editor:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
 
     if not args.no_tray:

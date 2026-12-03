@@ -237,7 +237,7 @@ fresh machine shows a SmartScreen prompt.
 - **Inspector** — per panel: background colour, image or animated GIF (fit / crop /
   stretch, dim), accent colour, **Theme for this panel only**, **Save panel** /
   **Saved panel designs**, **Pause updates for this screen**, **Remove all layers from
-  this panel**. Per layer: metric, widget (big number or bar), position, size, colour,
+  this panel**. Per layer: metric, widget (big number, bar, gauge dial or line graph), position, size, colour,
   text sizing, decimals, unit, gauge min/max, alignment. Animated GIFs loop through
   the native item-list path (up to 40 frames), so they do not re-upload a JPEG every
   frame. Video is not accepted directly; convert a short clip to GIF first. GIFs need

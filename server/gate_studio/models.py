@@ -62,9 +62,9 @@ class Layer(BaseModel):
 
     # metric layers
     metric: str = "cpu_percent"
-    #: number = value right now, bar = current value as a gauge,
+    #: number = value right now, bar = horizontal fill, gauge = dial,
     #: line = history over ``history_minutes``
-    widget: Literal["number", "bar", "line"] = "number"
+    widget: Literal["number", "bar", "line", "gauge"] = "number"
     history_minutes: int = 10
 
     # text layers

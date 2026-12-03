@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -253,8 +254,54 @@ def _ps_quote(value: object) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+_RESTART_LINE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:[+-]\d{2}:\d{2}|Z))\s+new process started\s*$"
+)
+
+
+def restarted_by_updater(data_dir: Path | None, window: float = 180.0) -> bool:
+    """Whether this process was just started by an older update helper.
+
+    Builds before 0.2.15 relaunch the new exe with their own arguments, so a
+    ``--silent`` install comes back invisible. Their helper still logs ``new
+    process started`` immediately before the launch, so a fresh entry in the
+    shared log identifies this process as that restart and lets it reopen the
+    editor even though it never received ``--restarted``.
+    """
+    if data_dir is None:
+        return False
+    log = Path(data_dir) / "updates" / "apply-update.log"
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines[-20:]):
+        match = _RESTART_LINE.match(line.strip())
+        if not match:
+            continue
+        try:
+            stamp = datetime.fromisoformat(match.group(1))
+        except ValueError:
+            return False
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - stamp.astimezone(timezone.utc)).total_seconds()
+        # A little negative slack covers clock rounding between the helper and
+        # this process; an old helper run must not open a window at next login.
+        return -30.0 <= age <= window
+    return False
+
+
 def _restart_args() -> list[str]:
-    return [str(value) for value in sys.argv[1:]]
+    """Arguments for the copy the updater starts.
+
+    ``--restarted`` makes the new process reopen the editor even when the app
+    was started at login with ``--silent``. Without it an update restarts into
+    an invisible background process, which looks exactly like a crash.
+    """
+    args = [str(value) for value in sys.argv[1:] if value != "--restarted"]
+    args.append("--restarted")
+    return args
 
 
 _TARGET_LINE = re.compile(r"^\$target\s*=\s*'((?:[^']|'')*)'\s*$", re.MULTILINE)
@@ -499,5 +546,6 @@ __all__ = [
     "is_newer",
     "launch_updater",
     "recover_from_failed_update",
+    "restarted_by_updater",
     "schedule_app_exit",
 ]

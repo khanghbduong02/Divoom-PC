@@ -140,6 +140,7 @@ export const api = {
       { method: "PUT", body: JSON.stringify(patch) },
     ),
   getSystem: () => request<SystemInfo>("/api/system"),
+  health: () => request<{ ok: boolean; version: string }>("/api/health"),
   checkUpdate: () => request<UpdateInfo>("/api/update/check"),
   installUpdate: () =>
     request<{ started: boolean; version: string | null }>("/api/update/install", {

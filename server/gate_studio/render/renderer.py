@@ -42,7 +42,9 @@ def _draw_layer(
     if not layer.visible:
         return
     value = values.get(layer.metric) if layer.kind == "metric" else None
-    if layer.kind == "metric" and layer.widget == "bar":
+    if layer.kind == "metric" and layer.widget == "gauge":
+        widgets.draw_gauge(draw, layer, value, temperature_unit)
+    elif layer.kind == "metric" and layer.widget == "bar":
         widgets.draw_bar(draw, layer, value)
     elif layer.kind == "metric" and layer.widget == "line":
         cutoff = now.timestamp() - max(1, layer.history_minutes) * 60

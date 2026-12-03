@@ -480,9 +480,18 @@ export default function Inspector({
                 >
                   <option value="number">Value right now</option>
                   <option value="bar">Progress bar</option>
+                  <option value="gauge">Gauge dial</option>
                   <option value="line">Line graph (history)</option>
                 </select>
               </Field>
+              {layer.widget === "gauge" && (
+                <p className="hint">
+                  The dial fills between Minimum and Maximum and shows the value in the
+                  middle. Gauges are drawn into the panel image, so they update when the
+                  panel is sent; turn off native stats in Settings for a dial that moves
+                  every refresh.
+                </p>
+              )}
               {layer.widget === "line" && (
                 <>
                   <Field label="History window">
@@ -574,7 +583,13 @@ export default function Inspector({
 
           {layer.kind === "metric" && layer.widget !== "number" && (
             <ColorField
-              label={layer.widget === "line" ? "Graph background" : "Bar track"}
+              label={
+                layer.widget === "line"
+                  ? "Graph background"
+                  : layer.widget === "gauge"
+                    ? "Gauge track"
+                    : "Bar track"
+              }
               value={layer.track_color}
               recent={recentColors}
               onChange={(track_color) => onLayer({ track_color })}

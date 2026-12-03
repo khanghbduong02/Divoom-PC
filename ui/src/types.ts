@@ -52,7 +52,7 @@ export function formatMetricValue(value: number | null | undefined, metric: Metr
 }
 
 export type Align = "left" | "center" | "right";
-export type Widget = "number" | "bar" | "line";
+export type Widget = "number" | "bar" | "line" | "gauge";
 
 export function isTemperatureMetric(metric: MetricKey): boolean {
   return metric === "cpu_temp" || metric === "gpu_temp";

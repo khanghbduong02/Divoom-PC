@@ -45,12 +45,33 @@ export default function Settings({ open, onClose }: Props) {
   const installUpdate = async () => {
     setInstallingUpdate(true);
     setUpdateError(null);
+    setNote("Downloading the update…");
     try {
       await api.installUpdate();
-      setNote("Update downloaded. Gate Theme Studio will restart automatically.");
+      setNote("Restarting Gate Theme Studio…");
+      // The app exits to let the helper replace the exe, so this page loses
+      // its server for a few seconds.  Wait for the new version to answer and
+      // then reload, instead of leaving the user on a dead page.
+      const version = update?.latest_version ?? null;
+      const deadline = Date.now() + 120_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        try {
+          const health = await api.health();
+          if (health.ok && (!version || health.version === version)) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // the old process is exiting or the new one has not bound the port yet
+        }
+      }
+      setNote(
+        "The update was installed, but the editor did not reconnect. Start Gate Theme Studio again from the Start menu or its shortcut.",
+      );
+      setInstallingUpdate(false);
     } catch (caught) {
       setUpdateError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
       setInstallingUpdate(false);
     }
   };

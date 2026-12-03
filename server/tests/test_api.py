@@ -933,3 +933,18 @@ def test_line_layer_round_trips_through_the_theme_api(client: TestClient) -> Non
     layer = saved["panels"][0]["layers"][0]
     assert layer["widget"] == "line"
     assert layer["history_minutes"] == 45
+
+
+def test_gauge_layer_round_trips_through_the_theme_api(client: TestClient) -> None:
+    theme = client.get("/api/theme").json()["theme"]
+    theme["panels"][0]["layers"] = [
+        {
+            "id": "gauge1", "kind": "metric", "metric": "gpu_percent", "widget": "gauge",
+            "x": 8, "y": 8, "w": 112, "h": 112, "color": "#00FF00",
+            "track_color": "#202020", "visible": True,
+        }
+    ]
+    saved = client.put("/api/theme", json=theme).json()["theme"]
+    layer = saved["panels"][0]["layers"][0]
+    assert layer["widget"] == "gauge"
+    assert layer["metric"] == "gpu_percent"

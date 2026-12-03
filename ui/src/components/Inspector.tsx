@@ -10,9 +10,19 @@ import type {
   SavedItem,
   Widget,
 } from "../types";
-import { METRICS, isTemperatureMetric, metricMeta } from "../types";
+import { METRICS, PANEL_SIZE, isTemperatureMetric, metricMeta } from "../types";
 import { mediaUrl } from "../api";
 import { SendIcon } from "./icons";
+
+/** A dial needs a square box, so thin number/bar layers are grown to fit one. */
+function boxForGauge(layer: Layer): Pick<Layer, "x" | "y" | "w" | "h"> {
+  const side = Math.min(64, Math.max(40, Math.round(Math.max(layer.w, layer.h) * 0.8)));
+  const centreX = layer.x + layer.w / 2;
+  const centreY = layer.y + layer.h / 2;
+  const x = Math.round(Math.min(PANEL_SIZE - side, Math.max(0, centreX - side / 2)));
+  const y = Math.round(Math.min(PANEL_SIZE - side, Math.max(0, centreY - side / 2)));
+  return { x, y, w: side, h: side };
+}
 
 interface Props {
   panel: Panel;
@@ -476,7 +486,16 @@ export default function Inspector({
               <Field label="Style">
                 <select
                   value={layer.widget}
-                  onChange={(event) => onLayer({ widget: event.target.value as Widget })}
+                  onChange={(event) => {
+                    const widget = event.target.value as Widget;
+                    // A 7 px-high bar leaves no room for a dial, so give the
+                    // layer a usable square instead of silently drawing nothing.
+                    if (widget === "gauge" && Math.min(layer.w, layer.h) < 32) {
+                      onLayer({ widget, ...boxForGauge(layer) });
+                    } else {
+                      onLayer({ widget });
+                    }
+                  }}
                 >
                   <option value="number">Value right now</option>
                   <option value="bar">Progress bar</option>
@@ -487,9 +506,9 @@ export default function Inspector({
               {layer.widget === "gauge" && (
                 <p className="hint">
                   The dial fills between Minimum and Maximum and shows the value in the
-                  middle. Gauges are drawn into the panel image, so they update when the
-                  panel is sent; turn off native stats in Settings for a dial that moves
-                  every refresh.
+                  middle. Thin layers are grown to a square when you pick a gauge. Gauges
+                  are drawn into the panel image, so they update when the panel is sent;
+                  turn off native stats in Settings for a dial that moves every refresh.
                 </p>
               )}
               {layer.widget === "line" && (

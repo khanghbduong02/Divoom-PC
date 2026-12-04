@@ -308,7 +308,13 @@ resume them. The watch and check interval are in **Settings → Other apps**.
 | GPU % / temp / VRAM / fan | NVML (`nvidia-ml-py`) for NVIDIA; LibreHardwareMonitor for AMD and Intel |
 | CPU temp | LibreHardwareMonitor's local web server, if it is running |
 
-Metrics the machine cannot supply render as `--`, never as a wrong number. Windows has
+Metrics the machine cannot supply render as `--`, never as a wrong number. The same
+placeholder is used when the PC itself is going away: a normal shutdown, restart,
+sign-out or sleep makes the agent send one last update per panel first (numbers
+`--`, bars, gauges and graphs empty; a text-only panel needs no picture reload), so
+the Gate cannot keep showing the last readings as if it were still connected. Quitting the app does the same. A hard power
+cut or a lost network link cannot be announced — only a running agent can update the
+device — so the last picture stays until the PC comes back. Windows has
 no unprivileged CPU-temperature API, so CPU temperature needs **LibreHardwareMonitor**
 running as administrator with its local web server on (Options → Remote Web Server →
 Run). The agent reads `http://127.0.0.1:8085/data.json` every two seconds. LibreHardwareMonitor
@@ -378,6 +384,13 @@ Browser UI (React)  ──HTTP/WS──▶  Agent (FastAPI)  ──HTTP──▶
   panel's text items, and re-installs a panel's artwork only when its baked pixels changed
   (or its ten-minute safety timer expired). A device error never kills it; it backs off
   and retries.
+- **Offline signal**: Windows' shutdown, sleep and sign-out notifications (plus a tray or
+  headless quit) make the agent send one last offline update per panel, with every metric
+  at `--` or zero, and hold the push loop long enough that a final live reading cannot
+  overwrite it. The hold is re-checked after the push lock, so an update that was already
+  waiting cannot undo the offline frame. The text items are blanked before the frames, so a device that keeps its
+  item layer never shows an old number above the offline picture. The next live push
+  installs the native artwork again.
 - **Single instance**: launching the exe again detects the running agent and just opens
   the editor instead of starting a second copy.
 - **Autostart** is a per-user `Run` entry, so no admin rights are involved.
@@ -391,6 +404,7 @@ server/gate_studio/
 ├── auth.py           bearer token gate
 ├── config.py         %APPDATA% storage, config.json, migration, media/
 ├── desktop.py        tray icon + start-with-Windows helpers
+├── session.py        Windows shutdown / sleep / sign-out hook
 ├── models.py         theme / panel / layer / device schema
 ├── presets.py        preset loader + presets/*.json
 ├── library.py        named user saves (saved.json)

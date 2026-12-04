@@ -358,6 +358,34 @@ def test_temperature_number_matches_the_editor_text_render() -> None:
     assert baked.tobytes() == typed.tobytes()
 
 
+def test_missing_readings_empty_every_widget() -> None:
+    """The offline frame must zero the baked widgets, not just the numbers."""
+    panel = Panel(
+        background=Background(color="#000000"),
+        layers=[
+            Layer.metric_layer(
+                "cpu_percent",
+                widget="bar",
+                x=0,
+                y=64,
+                w=100,
+                h=8,
+                color="#FFFFFF",
+                track_color="#333333",
+            ),
+            Layer.metric_layer("ram_percent", widget="gauge", x=64, y=0, w=60, h=60),
+            Layer.metric_layer("cpu_temp", widget="number", x=4, y=4, w=44, h=16),
+        ],
+    )
+    offline = render_panel(panel, {})
+    live = render_panel(panel, {"cpu_percent": 80, "ram_percent": 80, "cpu_temp": 44})
+
+    assert live.getpixel((10, 68)) == (255, 255, 255)
+    assert offline.getpixel((10, 68)) == (51, 51, 51)
+    assert offline.getpixel((90, 68)) == (51, 51, 51)
+    assert offline.tobytes() != live.tobytes()
+
+
 def test_fahrenheit_changes_a_temperature_layer() -> None:
     layer = Layer.metric_layer("cpu_temp", x=0, y=0, w=128, h=40, scale=4, auto_scale=True)
     panel = Panel(background=Background(color="#000000"), layers=[layer])

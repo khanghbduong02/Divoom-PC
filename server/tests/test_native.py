@@ -682,6 +682,35 @@ def test_setup_items_adds_a_throwaway_first_item() -> None:
     assert items[1]["TextString"] == "12%"
 
 
+def test_temperature_placeholder_uses_a_face_with_a_minus_glyph() -> None:
+    """The Gate's temperature faces are digit-only; ``--`` needs the general
+    face or the offline placeholder would draw nothing at all."""
+    panel = Panel(
+        layers=[Layer.metric_layer("cpu_temp", widget="number", x=8, y=8, w=48, h=16)]
+    )
+    missing = build_items(panel, {}, datetime(2026, 1, 2, 3, 4))
+    assert missing[0]["TextString"] == "--"
+    assert missing[0]["font"] == 80
+
+    live = build_items(panel, {"cpu_temp": 46.0}, datetime(2026, 1, 2, 3, 4))
+    assert live[0]["TextString"] == "46"
+    assert live[0]["font"] in (526, 420, 448, 522)
+
+    # A negative reading has a '-' too, so it must not use a digit face either.
+    negative = build_items(panel, {"cpu_temp": -5.0}, datetime(2026, 1, 2, 3, 4))
+    assert negative[0]["TextString"] == "-5"
+    assert negative[0]["font"] == 80
+
+
+def test_temperature_gauge_placeholder_uses_the_general_face() -> None:
+    panel = Panel(
+        layers=[Layer.metric_layer("gpu_temp", widget="gauge", x=16, y=16, w=96, h=96)]
+    )
+    items = build_items(panel, {}, datetime(2026, 1, 2, 3, 4))
+    assert items[0]["TextString"] == "--"
+    assert items[0]["font"] == 80
+
+
 def test_setup_items_varies_the_throwaway_item() -> None:
     """A refresh must not send a byte-identical item list: a firmware that
     skips an unchanged list would keep showing the old background."""

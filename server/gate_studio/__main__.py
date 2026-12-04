@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import quote
 
@@ -53,6 +54,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-discovery", action="store_true", help="skip the startup LAN discovery")
     parser.add_argument(
         "--no-autostart", action="store_true", help="do not register at login (used by smoke tests)"
+    )
+    parser.add_argument(
+        "--no-session-watch",
+        action="store_true",
+        help="do not listen for Windows shutdown/sleep events (used by smoke tests)",
     )
     parser.add_argument(
         "--restarted",
@@ -193,7 +199,13 @@ class LocalApi:
             return None
 
 
-def run_tray_session(server: uvicorn.Server, api: LocalApi, url: str, settings: dict) -> None:
+def run_tray_session(
+    server: uvicorn.Server,
+    api: LocalApi,
+    url: str,
+    settings: dict,
+    on_exit: Callable[[], None] | None = None,
+) -> None:
     updates = {"enabled": bool(settings.get("auto_push", True))}
 
     def open_editor() -> None:
@@ -222,7 +234,10 @@ def run_tray_session(server: uvicorn.Server, api: LocalApi, url: str, settings: 
     )
     if icon is None:
         return
-    # the tray loop ended, so the user asked to quit (or the session closed)
+    # The tray loop ended, so the user asked to quit (or the session closed).
+    # Leave the panels offline before the agent stops answering for them.
+    if on_exit is not None:
+        on_exit()
     server.should_exit = True
 
 
@@ -282,6 +297,7 @@ def main(argv: list[str] | None = None) -> None:
     log.info("sensor helper: %s", sensor_state)
 
     app = create_app(store, port=args.port)
+    state = app.state.gate
     server = uvicorn.Server(
         uvicorn.Config(app, host=host, port=args.port, log_level="warning", log_config=None)
     )
@@ -320,6 +336,38 @@ def main(argv: list[str] | None = None) -> None:
     else:
         print("  device : not configured — use the connection wizard in the editor")
 
+    # Windows tells every top-level window before it shuts down, sleeps or
+    # signs out.  Use that warning to replace the live readings with "--" so a
+    # frozen panel cannot pass for a connected PC.
+    session_watch = None
+    if not args.no_session_watch:
+        from .session import start_session_watch
+
+        session_watch = start_session_watch(
+            on_offline=lambda reason: state.show_pc_offline(
+                reason, budget=4.5, timeout=2.5
+            ),
+            on_resume=state.resume_metrics,
+        )
+        if session_watch is None:
+            log.info("session watch unavailable")
+
+    left_offline = False
+
+    def leave_offline() -> None:
+        nonlocal left_offline
+        if left_offline:
+            return
+        left_offline = True
+        try:
+            # Quitting is not on Windows' shutdown clock, but the tray icon is
+            # already gone; do not keep the process alive for long.
+            state.show_pc_offline(
+                "Gate Theme Studio is closing", budget=4.0, timeout=1.5
+            )
+        except Exception:  # noqa: BLE001 - quitting must not fail
+            log.exception("could not leave the display offline")
+
     if not args.no_discovery and not config.device.configured:
         def _announce() -> None:
             try:
@@ -343,9 +391,11 @@ def main(argv: list[str] | None = None) -> None:
                 {
                     "auto_push": config.settings.auto_push,
                 },
+                on_exit=leave_offline,
             )
         except KeyboardInterrupt:
             pass
+        leave_offline()
         server.should_exit = True
     else:
         # headless: the HTTP thread owns the lifetime
@@ -353,8 +403,11 @@ def main(argv: list[str] | None = None) -> None:
             while thread.is_alive():
                 thread.join(timeout=0.5)
         except KeyboardInterrupt:
+            leave_offline()
             server.should_exit = True
 
+    if session_watch is not None:
+        session_watch.stop()
     thread.join(timeout=5)
     log.info("agent stopped")
 

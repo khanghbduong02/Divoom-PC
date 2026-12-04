@@ -174,6 +174,15 @@ class AppState:
         self.takeover_pending = bool(self.config.settings.restore_on_start)
         self._last_rediscovery = 0.0
 
+        #: the Gate was deliberately left showing "--" because this PC is
+        #: shutting down, sleeping, signing out or quitting the app
+        self.metrics_offline = False
+        self.offline_since: float | None = None
+        self.offline_reason = ""
+        #: monotonic instant before which the push loop must not overwrite the
+        #: offline frames (a shutdown or sleep can take several seconds)
+        self.offline_until = 0.0
+
         # Divoom-cloud watcher; separate from the push loop so a slow cloud
         # request can never hold up sensor updates.
         self._watch_thread: Thread | None = None
@@ -289,6 +298,184 @@ class AppState:
         self.last_frames.clear()
         if self.config.settings.restore_on_start:
             self.takeover_pending = True
+
+    # -- offline display -----------------------------------------------
+    def offline_status(self) -> dict[str, object]:
+        return {
+            "active": self.metrics_offline,
+            "since": self.offline_since,
+            "reason": self.offline_reason,
+        }
+
+    def show_pc_offline(
+        self,
+        reason: str = "the PC is offline",
+        *,
+        hold: float = 60.0,
+        budget: float = 20.0,
+        timeout: float = 2.5,
+    ) -> bool:
+        """Leave every panel showing an offline state before this PC goes away.
+
+        Numbers become ``--`` and bars, gauge sweeps and graphs go to zero, so
+        a display that is no longer receiving sensor data cannot be mistaken
+        for a live one.  This is called from the Windows session hook (a
+        shutdown, restart, sign-out or sleep), from a tray/headless quit, and
+        from ``POST /api/system/offline``.
+
+        Live text is blanked in place.  A panel that also has baked bars, gauge
+        sweeps or graphs is redrawn as a whole offline frame, because those are
+        pixels and would otherwise keep yesterday's reading underneath.  Only
+        the redrawn panels lose their native layout, so a text-only panel can
+        come back with a flash-free text update instead of a Loading screen.
+        """
+        # A shutdown and its end-session message should not push twice.
+        if self.metrics_offline and hold > 0 and time.monotonic() < self.offline_until:
+            return True
+        if not self.config.device.configured:
+            return False
+        theme = self.applied_theme
+        paused = self.paused_indices()
+        targets = [
+            index
+            for index, panel in enumerate(theme.panels)
+            if index not in paused and not _is_empty_panel(panel)
+        ]
+        if not targets:
+            return False
+
+        # An empty values mapping is "no metric is available": every number
+        # formats as --, and every baked widget paints its empty state.
+        values: dict[str, float | None] = {}
+        now = datetime.now()
+        unit = self.config.settings.temperature_unit
+        deadline = time.monotonic() + max(0.5, budget)
+        # Never wait on the push loop forever: Windows gives a shutdown a few
+        # seconds, and this call runs inside the window procedure.
+        if not self.frame_lock.acquire(timeout=min(1.5, max(0.25, budget))):
+            log.warning("display stayed live: the update loop was busy")
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self.frame_lock.release()
+            log.warning("display stayed live: no time left for a push")
+            return False
+        # Each request may use at most what is left of the budget, so a slow
+        # first answer cannot make a shutdown wait past Windows' patience.
+        transport = self._offline_transport(min(timeout, remaining))
+        complete = True
+        try:
+            native = {
+                index
+                for index in self.native_layouts
+                if index in targets and index < len(theme.panels)
+            }
+            # A panel whose readings are all live text needs no new artwork:
+            # its numbers can become "--" without making the Gate reload a
+            # GIF and flash its Loading screen.  A baked bar, ring or graph
+            # does need a redrawn picture to reach zero.
+            raster = [
+                index
+                for index in targets
+                if index not in native or bool(snapshot_layers(theme.panels[index]))
+            ]
+            def remaining() -> float:
+                """Never let one request outlast the little time we have."""
+                return min(timeout, max(0.25, deadline - time.monotonic()))
+
+            # A redrawn panel is one request and the most visible part, so it
+            # goes first.  A text-only panel needs only the item lists below.
+            if raster:
+                if time.monotonic() >= deadline:
+                    complete = False
+                else:
+                    images = render_all(
+                        theme,
+                        values,
+                        self.store.media_dir,
+                        now,
+                        history={},
+                        temperature_unit=unit,
+                    )
+                    _push(
+                        self,
+                        raster,
+                        images,
+                        transport=transport,
+                        timeout=remaining(),
+                    )
+            # Blank the live numbers too: the frame above contains them as
+            # pixels, but a device that keeps its old item layer would draw the
+            # previous reading on top of it.
+            for index in sorted(native):
+                if time.monotonic() >= deadline:
+                    complete = False
+                    break
+                items = build_items(theme.panels[index], values, now, unit)
+                if not items:
+                    continue
+                transport.send_item_list(index, items, timeout=remaining())
+                log.info(
+                    "offline panel %d: %s",
+                    index,
+                    " ".join(str(item["TextString"]) for item in items),
+                )
+            if not complete:
+                log.warning(
+                    "ran out of time leaving the display offline; it will retry"
+                )
+                return False
+
+            # Set the hold while this thread still owns the push lock, or the
+            # update loop could send one live reading between the release and
+            # the assignment.
+            #
+            # The live layouts of redrawn panels pointed at artwork the device
+            # no longer shows, so a returning PC has to install those designs
+            # again rather than send text on top of the offline image.
+            # Text-only panels keep their layout and come back with a
+            # flash-free text update.
+            for index in raster:
+                self.native_layouts.pop(index, None)
+                self.last_frames.pop(index, None)
+            if raster:
+                self.native_setup_at = 0.0
+            self.metrics_offline = True
+            self.offline_since = time.time()
+            self.offline_reason = reason
+            self.offline_until = time.monotonic() + max(0.0, hold)
+            self.device_online = True
+            self.takeover_pending = False
+            self.last_error = None
+        except DeviceError as exc:
+            log.warning("could not leave the display offline: %s", exc.message)
+            self.last_error = exc.as_dict()
+            return False
+        finally:
+            self.frame_lock.release()
+            transport.close()
+
+        log.info("display left offline (%s)", reason)
+        return True
+
+    def resume_metrics(self) -> None:
+        """Let the push loop take the panels back with live readings."""
+        self.offline_until = 0.0
+        self.metrics_offline = False
+        self.offline_since = None
+        self.offline_reason = ""
+        self._next_push = 0.0
+
+    def _offline_transport(self, timeout: float = 2.5) -> DeviceTransport:
+        """A short-timeout connection for a push that must finish quickly."""
+        device = self.config.device
+        return DeviceTransport(
+            device.host or "",
+            device.port,
+            device.local_token,
+            device.protocol,
+            timeout=timeout,
+        )
 
     def maybe_rediscover(self) -> bool:
         """Follow a Gate whose DHCP address changed after a reboot.
@@ -587,6 +774,11 @@ class ApplySavedPanelRequest(BaseModel):
 
 class AutostartRequest(BaseModel):
     enabled: bool
+
+
+class OfflineRequest(BaseModel):
+    #: true leaves the Gate showing "--"; false brings live readings back
+    active: bool = True
 
 
 # -- helpers -----------------------------------------------------------
@@ -1066,9 +1258,16 @@ def _reset_pic_ids_on_start(state: AppState) -> None:
         state.last_error = exc.as_dict()
 
 
-def _push(state: AppState, panels: list[int] | None, images: list) -> list[dict[str, object]]:
+def _push(
+    state: AppState,
+    panels: list[int] | None,
+    images: list,
+    transport: DeviceTransport | None = None,
+    timeout: float | None = None,
+) -> list[dict[str, object]]:
     with state.frame_lock:
-        transport = state.transport()
+        if transport is None:
+            transport = state.transport()
         targets = range(len(images)) if panels is None else panels
         frames = [
             (index, encode_jpeg(images[index]))
@@ -1088,7 +1287,11 @@ def _push(state: AppState, panels: list[int] | None, images: list) -> list[dict[
                 (payload, [index], state.ids.next()) for index, payload in frames
             ]
             try:
-                reply = batch_sender(batch)
+                reply = (
+                    batch_sender(batch)
+                    if timeout is None
+                    else batch_sender(batch, timeout=timeout)
+                )
             except DeviceError as exc:
                 if exc.kind is not DeviceErrorKind.DEVICE:
                     raise
@@ -1096,7 +1299,7 @@ def _push(state: AppState, panels: list[int] | None, images: list) -> list[dict[
                 # the panels rather than leaving the display behind.
                 log.warning("Draw/CommandList rejected; using single-panel sends")
                 for index, payload in frames:
-                    result = _send_panel(state, transport, payload, index)
+                    result = _send_panel(state, transport, payload, index, timeout)
                     state.last_frames[index] = payload
                     results.append(result)
             else:
@@ -1114,7 +1317,7 @@ def _push(state: AppState, panels: list[int] | None, images: list) -> list[dict[
                     )
         else:
             for index, payload in frames:
-                result = _send_panel(state, transport, payload, index)
+                result = _send_panel(state, transport, payload, index, timeout)
                 state.last_frames[index] = payload
                 results.append(result)
         state.last_replies = results
@@ -1127,6 +1330,7 @@ def _send_panel(
     transport: DeviceTransport,
     payload: bytes,
     panel: int,
+    timeout: float | None = None,
 ) -> dict[str, object]:
     """Upload one panel frame, resetting the PicID sequence when due.
 
@@ -1136,7 +1340,11 @@ def _send_panel(
     if state.frames_since_reset >= PIC_RESET_EVERY:
         _reset_pic_ids(state, transport)
     pic_id = state.ids.next()
-    reply = transport.send_frame(payload, [panel], pic_id)
+    reply = (
+        transport.send_frame(payload, [panel], pic_id)
+        if timeout is None
+        else transport.send_frame(payload, [panel], pic_id, timeout=timeout)
+    )
     state.frames_since_reset += 1
     return {
         "panel": panel,
@@ -1170,6 +1378,16 @@ def _push_loop(state: AppState) -> None:
         settings = state.config.settings
         if not settings.auto_push or not state.config.device.configured:
             continue
+        if time.monotonic() < state.offline_until:
+            # A shutdown or sleep is about to happen; keep the "--" panels
+            # instead of racing one more live reading onto the Gate.
+            continue
+        if state.metrics_offline:
+            # The hold expired without the PC leaving (a cancelled shutdown,
+            # or a sleep that did not happen): show live readings again.
+            state.metrics_offline = False
+            state.offline_since = None
+            state.offline_reason = ""
         if state.takeover_pending and settings.restore_on_start:
             # The Gate boots into its last Divoom face. Take the screens back
             # once it is reachable again, including after a DHCP change.
@@ -1181,6 +1399,11 @@ def _push_loop(state: AppState) -> None:
         state._next_push = now + settings.push_interval
         try:
             with state.frame_lock:
+                if time.monotonic() < state.offline_until:
+                    # A shutdown or sleep blanked the panels while this pass
+                    # was waiting for the lock; do not undo it with a live
+                    # frame that was computed before the offline push.
+                    continue
                 transport = state.transport()
                 if settings.native_stats and settings.allow_lan:
                     if not state.native_layouts:
@@ -1443,6 +1666,10 @@ def create_app(
             settings.push_interval = patch.push_interval
         if patch.auto_push is not None:
             settings.auto_push = patch.auto_push
+            if patch.auto_push:
+                # Resume immediately after an offline leave (for example a
+                # cancelled shutdown) instead of waiting out the hold.
+                state.resume_metrics()
         if patch.native_stats is not None:
             settings.native_stats = patch.native_stats
             state.native_layouts.clear()
@@ -1504,6 +1731,7 @@ def create_app(
             "skipped_frames": state.skipped_frames,
             "paused_panels": state.paused_snapshot(),
             "external_watch": state.external_watch_state(),
+            "offline": state.offline_status(),
         }
 
     @app.post("/api/system/sensors/install")
@@ -1532,6 +1760,18 @@ def create_app(
             "autostart": _apply_autostart(state, body.enabled),
             "supported": autostart_supported(),
         }
+
+    @app.post("/api/system/offline")
+    def set_offline(body: OfflineRequest) -> dict[str, object]:
+        """Blank the Gate (or bring it back) without waiting for a shutdown.
+
+        The Windows session hook uses the same state, so this endpoint is also
+        how the feature can be exercised and checked on a running app.
+        """
+        shown = state.show_pc_offline("offline was requested") if body.active else False
+        if not body.active:
+            state.resume_metrics()
+        return {"shown": shown, "offline": state.offline_status()}
 
     # -- updates -------------------------------------------------------
     @app.get("/api/update/check")
@@ -1833,7 +2073,9 @@ def create_app(
             return {"results": [], "skipped": skipped}
 
         _apply_draft(state, panels)
-        # An explicit Apply or Send all is the user taking the screens back.
+        # An explicit Apply or Send all is the user taking the screens back,
+        # including from an offline "--" left by a cancelled shutdown.
+        state.resume_metrics()
         state.resume_panels(panels)
         native_panels = _active_native_panels(state, state.applied_theme, panels)
         if (
@@ -1903,6 +2145,7 @@ def create_app(
             "watch_ready": state._watch_ready.is_set(),
             "hardware": state.collector.hardware(),
             "temperature_unit": state.config.settings.temperature_unit,
+            "offline": state.offline_status(),
         }
 
     # -- live preview --------------------------------------------------

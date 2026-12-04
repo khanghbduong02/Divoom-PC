@@ -164,8 +164,15 @@ class DeviceTransport:
         self.close()
 
     def _post(
-        self, payload: dict[str, object], *, retry_read_timeout: bool = False
+        self,
+        payload: dict[str, object],
+        *,
+        retry_read_timeout: bool = False,
+        timeout: float | None = None,
     ) -> dict[str, object]:
+        # A caller that is racing a shutdown can shorten one request without
+        # rebuilding the whole connection; it still gets the same errors.
+        request_timeout = self.timeout if timeout is None else max(0.1, float(timeout))
         body = dict(payload)
         if self.local_token is not None:
             body["LocalToken"] = self.local_token
@@ -173,7 +180,7 @@ class DeviceTransport:
         attempts = 2 if retry_read_timeout else 1
         for attempt in range(attempts):
             try:
-                response = self._client.post(self.url, json=body, timeout=self.timeout)
+                response = self._client.post(self.url, json=body, timeout=request_timeout)
                 break
             except (httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
                 if attempt + 1 < attempts:
@@ -182,7 +189,7 @@ class DeviceTransport:
                 raise DeviceError(
                     DeviceErrorKind.TIMEOUT,
                     f"{self.host}:{self.port} accepted the connection but did not answer in "
-                    f"{self.timeout:g}s.",
+                    f"{request_timeout:g}s.",
                     hint=(
                         "The device may be busy or asleep. Try again in a few seconds; "
                         "if it still does not answer, power-cycle it."
@@ -191,7 +198,7 @@ class DeviceTransport:
             except httpx.ConnectTimeout as exc:
                 raise DeviceError(
                     DeviceErrorKind.TIMEOUT,
-                    f"No reply from {self.host} within {self.timeout:g}s while connecting to port {self.port}.",
+                    f"No reply from {self.host} within {request_timeout:g}s while connecting to port {self.port}.",
                     hint=(
                         "The device is off, asleep or on another network — or this port is closed "
                         "(wrong hardware revision: 80 for HW 400, 9000 for HW 402)."
@@ -310,18 +317,23 @@ class DeviceTransport:
         pic_id: int,
         speed_ms: int = 1000,
         width: int = 128,
+        timeout: float | None = None,
     ) -> dict[str, object]:
         """Push one 128x128 JPEG to the selected panels.
 
         ``PicNum`` is the total frame count of this transfer; a still image is 1.
         """
-        return self._post(self._frame_command(jpeg, panels, pic_id, speed_ms, width))
+        return self._post(
+            self._frame_command(jpeg, panels, pic_id, speed_ms, width),
+            timeout=timeout,
+        )
 
     def send_frames(
         self,
         frames: list[tuple[bytes, list[int], int]],
         speed_ms: int = 1000,
         width: int = 128,
+        timeout: float | None = None,
     ) -> dict[str, object]:
         """Push several independent panel images in one ``Draw/CommandList``.
 
@@ -336,7 +348,10 @@ class DeviceTransport:
             self._frame_command(jpeg, panels, pic_id, speed_ms, width)
             for jpeg, panels, pic_id in frames
         ]
-        return self._post({"Command": "Draw/CommandList", "CommandList": commands})
+        return self._post(
+            {"Command": "Draw/CommandList", "CommandList": commands},
+            timeout=timeout,
+        )
 
     def send_item_list(
         self,
@@ -344,6 +359,7 @@ class DeviceTransport:
         items: list[dict[str, object]],
         background_gif: str | None = None,
         new_flag: bool = False,
+        timeout: float | None = None,
     ) -> dict[str, object]:
         """Update native text items on one panel without redrawing its background.
 
@@ -361,7 +377,7 @@ class DeviceTransport:
         if background_gif:
             # The device API misspells this field; it must stay "BackgroudGif".
             payload["BackgroudGif"] = background_gif
-        return self._post(payload)
+        return self._post(payload, timeout=timeout)
 
 
 def probe_endpoint(

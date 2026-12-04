@@ -1244,3 +1244,250 @@ def test_gauge_layer_round_trips_through_the_theme_api(client: TestClient) -> No
     layer = saved["panels"][0]["layers"][0]
     assert layer["widget"] == "gauge"
     assert layer["metric"] == "gpu_percent"
+
+
+class _OfflineTransport:
+    """Records the one push a PC-offline leave sends to the Gate."""
+
+    def __init__(self) -> None:
+        self.items: list[dict[str, object]] = []
+        self.batches: list[list] = []
+        self.singles: list[dict[str, object]] = []
+        self.resets = 0
+        self.closed = False
+
+    def send_item_list(
+        self, panel, items, background_gif=None, new_flag=False, timeout=None
+    ):
+        self.items.append(
+            {
+                "panel": panel,
+                "text": [item["TextString"] for item in items],
+                "fonts": [item["font"] for item in items],
+            }
+        )
+        return {"error_code": 0}
+
+    def send_frames(self, frames, timeout=None):
+        self.batches.append(list(frames))
+        return {"error_code": 0}
+
+    def send_frame(self, payload, panels, pic_id, timeout=None):
+        self.singles.append({"bytes": len(payload), "panels": list(panels)})
+        return {"error_code": 0}
+
+    def reset_pic_id(self):
+        self.resets += 1
+        return {"error_code": 0}
+
+    def close(self):
+        self.closed = True
+
+
+def _offline_state(client: TestClient, monkeypatch):
+    """An applied two-panel design that has just been installed natively."""
+    state = client.app.state.gate
+    state.config.settings.auto_push = False  # keep the background loop out
+    state.config.device.host = "192.0.2.1"
+    state.config.device.port = 9000
+    state.config.device.protocol = "hw402"
+    state.applied_theme.panels[0] = Panel(
+        layers=[Layer.metric_layer("cpu_temp", widget="number", x=8, y=8, w=48, h=16)]
+    )
+    state.applied_theme.panels[1] = Panel(
+        layers=[Layer.metric_layer("ram_percent", widget="gauge", x=16, y=16, w=96, h=96)]
+    )
+    state.native_layouts = {
+        0: NativePanel(panel=0, background_name="native-a.gif", digest="a", installed_at=1.0),
+        1: NativePanel(panel=1, background_name="native-b.gif", digest="b", installed_at=1.0),
+    }
+    state.last_frames = {0: b"old", 1: b"old"}
+    transport = _OfflineTransport()
+    monkeypatch.setattr(state, "_offline_transport", lambda timeout=2.5: transport)
+    return state, transport
+
+
+def test_offline_push_blanks_every_metric(client: TestClient, monkeypatch) -> None:
+    state, transport = _offline_state(client, monkeypatch)
+
+    assert state.show_pc_offline("test shutdown") is True
+
+    # Numbers go first, with the general face that has the '-' placeholder.
+    assert [entry["panel"] for entry in transport.items] == [0, 1]
+    assert [entry["text"] for entry in transport.items] == [["--"], ["--"]]
+    # 80 is the general 5x7 face (temperature placeholder); 32 is the general
+    # 16x16 face the gauge already uses for its value.
+    assert [entry["fonts"] for entry in transport.items] == [[80], [32]]
+    # Only the gauge has baked pixels that must be redrawn to zero; the
+    # temperature panel is live text and keeps its artwork (no Loading flash).
+    assert transport.batches == []
+    assert [entry["panels"] for entry in transport.singles] == [[1]]
+    assert transport.closed is True
+
+    assert set(state.native_layouts) == {0}
+    assert state.last_frames == {0: b"old"}
+    assert state.metrics_offline is True
+    assert state.offline_reason == "test shutdown"
+    assert state.offline_since is not None
+    assert state.offline_until > time.monotonic()
+
+    # The end-session message after a shutdown must not push a second time.
+    assert state.show_pc_offline("again") is True
+    assert len(transport.items) == 2 and len(transport.singles) == 1
+
+
+def test_offline_honours_paused_panels(client: TestClient, monkeypatch) -> None:
+    state, transport = _offline_state(client, monkeypatch)
+    state.pause_panels([1], source="manual", reason="leave this screen")
+
+    assert state.show_pc_offline("test shutdown") is True
+
+    assert [entry["panel"] for entry in transport.items] == [0]
+    assert transport.batches == []
+    assert transport.singles == []
+
+
+def test_an_offline_push_that_runs_out_of_time_claims_nothing(
+    client: TestClient, monkeypatch
+) -> None:
+    """A partial push must not report the panels as offline or set the hold."""
+    state, transport = _offline_state(client, monkeypatch)
+
+    def slow_items(
+        panel, items, background_gif=None, new_flag=False, timeout=None
+    ):
+        time.sleep(0.6)
+        return _OfflineTransport.send_item_list(
+            transport, panel, items, background_gif, new_flag, timeout
+        )
+
+    monkeypatch.setattr(transport, "send_item_list", slow_items)
+
+    assert state.show_pc_offline("too slow", budget=0.5, timeout=0.2) is False
+
+    assert state.metrics_offline is False
+    assert state.offline_until == 0
+    assert state.offline_reason == ""
+    # The redrawn panel goes first; one text panel was blanked before the
+    # second item list ran out of time, and the push must not claim success.
+    assert [entry["panels"] for entry in transport.singles] == [[1]]
+    assert len(transport.items) == 1
+
+
+def test_offline_endpoint_round_trip(client: TestClient, monkeypatch) -> None:
+    state, transport = _offline_state(client, monkeypatch)
+
+    active = client.post("/api/system/offline", json={"active": True})
+    assert active.status_code == 200
+    assert active.json()["shown"] is True
+    assert active.json()["offline"]["active"] is True
+    assert active.json()["offline"]["reason"] == "offline was requested"
+    assert [entry["panels"] for entry in transport.singles] == [[1]]
+
+    resumed = client.post("/api/system/offline", json={"active": False})
+    assert resumed.status_code == 200
+    assert resumed.json()["offline"]["active"] is False
+
+
+def test_offline_endpoint_is_safe_without_a_device(client: TestClient) -> None:
+    response = client.post("/api/system/offline", json={"active": True})
+    assert response.status_code == 200
+    assert response.json()["shown"] is False
+    assert response.json()["offline"]["active"] is False
+
+
+def test_system_reports_the_offline_display(client: TestClient) -> None:
+    state = client.app.state.gate
+    state.metrics_offline = True
+    state.offline_reason = "the PC is going to sleep"
+
+    body = client.get("/api/system").json()
+    assert body["offline"]["active"] is True
+    assert body["offline"]["reason"] == "the PC is going to sleep"
+    assert "offline" in client.get("/api/diagnostics").json()
+
+
+def test_resume_metrics_clears_the_offline_hold(client: TestClient) -> None:
+    state = client.app.state.gate
+    state.metrics_offline = True
+    state.offline_since = 123.0
+    state.offline_reason = "test"
+    state.offline_until = time.monotonic() + 60
+    state._next_push = time.monotonic() + 60
+
+    state.resume_metrics()
+
+    assert state.metrics_offline is False
+    assert state.offline_since is None
+    assert state.offline_reason == ""
+    assert state.offline_until == 0
+    assert state._next_push == 0
+
+
+def test_send_brings_the_readings_back_after_an_offline_leave(
+    client: TestClient, monkeypatch
+) -> None:
+    state = client.app.state.gate
+    state.metrics_offline = True
+    state.offline_until = time.monotonic() + 60
+    monkeypatch.setattr("gate_studio.api._push", lambda *args, **kwargs: [])
+
+    assert client.post("/api/send", json={"panels": [0]}).status_code == 200
+
+    assert state.metrics_offline is False
+    assert state.offline_until == 0
+
+
+def test_a_push_waiting_for_the_lock_does_not_overwrite_the_offline_panels(
+    client: TestClient, monkeypatch
+) -> None:
+    """The hold must be re-checked after acquiring the push lock.
+
+    Otherwise an update that passed the check before a shutdown and then
+    blocked on the lock would send a live frame right after the offline one.
+    """
+    state = client.app.state.gate
+    state.config.device.host = "192.0.2.1"
+    state.config.device.port = 9000
+    state.config.device.protocol = "hw402"
+    state.config.settings.auto_push = True
+    state.config.settings.native_stats = False
+    state.config.settings.external_watch = False
+    state.config.settings.restore_on_start = False
+    state.config.settings.push_interval = 0.5
+    state.applied_theme.panels[0] = Panel(
+        layers=[Layer.metric_layer("cpu_percent", widget="number", x=0, y=0, w=40, h=16)]
+    )
+    state.takeover_pending = False
+    state._next_push = 0
+    sent: list[list[int]] = []
+
+    class _PushOnly:
+        def send_frame(self, payload, panels, pic_id):
+            sent.append(list(panels))
+            return {"error_code": 0}
+
+        def send_frames(self, batch):
+            sent.extend(list(panels) for _payload, panels, _pic in batch)
+            return {"error_code": 0}
+
+        def reset_pic_id(self):
+            return {"error_code": 0}
+
+    monkeypatch.setattr(state, "transport", lambda: _PushOnly())
+
+    state.stop_pusher()
+    assert state.frame_lock.acquire(timeout=1.0)
+    try:
+        state.start_pusher()
+        # The loop passes the pre-lock hold check and blocks on the lock here.
+        time.sleep(0.6)
+        state.offline_until = time.monotonic() + 60
+    finally:
+        state.frame_lock.release()
+    try:
+        time.sleep(0.9)
+        assert sent == []
+    finally:
+        state.stop_pusher()
+        state.offline_until = 0

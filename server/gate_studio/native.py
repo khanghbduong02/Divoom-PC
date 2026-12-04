@@ -129,6 +129,21 @@ def _temperature_face(layer: Layer, scale: int) -> tuple[int, int, int]:
     return _face_for(faces, scale)
 
 
+def _temperature_number_face(
+    layer: Layer, plan: widgets.TemperatureLayout
+) -> tuple[int, int, int]:
+    """The face for a temperature number, placeholder included.
+
+    The Gate's temperature faces are digit-only, so the ``--`` used when no
+    reading is available (or a negative reading) would have no glyph to draw.
+    Fall back to the general 5x7 face that every other placeholder uses.
+    """
+    text = plan.number
+    if text and all(char.isdigit() or char == "." for char in text):
+        return _temperature_face(layer, plan.number_scale)
+    return 80, *_FONTS[80]
+
+
 def _aligned_x(layer: Layer, width: int) -> int:
     """Left edge of a device text block inside its layer box."""
     x = int(layer.x)
@@ -189,9 +204,7 @@ def build_items(
                 if plan is None:
                     continue
                 text = plan.number
-                font, font_width, font_height = _temperature_face(
-                    layer, plan.number_scale
-                )
+                font, font_width, font_height = _temperature_number_face(layer, plan)
                 text_width = min(128, font_width * len(text))
                 gap = max(1, plan.scale)
                 x = plan.unit_x - gap - text_width
@@ -221,9 +234,7 @@ def build_items(
             text = plan.number
             if not text:
                 continue
-            font, font_width, font_height = _temperature_face(
-                layer, plan.number_scale
-            )
+            font, font_width, font_height = _temperature_number_face(layer, plan)
             text_width = min(128, font_width * len(text))
             gap = max(1, plan.scale)
             x = plan.unit_x - gap - text_width

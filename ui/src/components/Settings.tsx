@@ -166,7 +166,8 @@ export default function Settings({ open, onClose }: Props) {
                   Keep readings live on the display
                   <em>
                     Sensor values update in the design already applied. Layout and colour changes
-                    wait for <strong>Apply</strong> or <strong>Send all</strong>.
+                    wait for <strong>Apply</strong> or <strong>Send all</strong>. Turning this off
+                    freezes the readings already on the Gate.
                   </em>
                 </span>
               </label>

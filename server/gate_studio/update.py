@@ -120,17 +120,47 @@ def pending_install(app_data_dir: Path | None) -> dict[str, object] | None:
         return None
     if not isinstance(data, dict) or not data.get("target"):
         return None
-    return {"version": str(data.get("version") or ""), "target": str(data["target"])}
+    return {
+        "version": str(data.get("version") or ""),
+        "target": str(data["target"]),
+        "source": str(data.get("source") or ""),
+    }
 
 
 def _write_install_pending(marker: Path, target: Path) -> None:
     try:
         marker.write_text(
-            json.dumps({"version": __version__, "target": str(target)}, indent=2),
+            json.dumps(
+                {
+                    "version": __version__,
+                    "target": str(target),
+                    # The exe that actually has the new build, so the editor can
+                    # say exactly which file to copy where.
+                    "source": str(Path(sys.executable).resolve()),
+                },
+                indent=2,
+            ),
             encoding="utf-8",
         )
     except OSError:
         pass
+
+
+def install_state(app_data_dir: Path | None) -> dict[str, object]:
+    """The installed-copy state the editor shows, and its cleanup.
+
+    A marker only means something while this session is the fallback copy. Once
+    the app runs from its real install path again (the user replaced the file),
+    the marker is stale and would otherwise warn forever.
+    """
+    running = running_from_update_folder(app_data_dir)
+    pending = pending_install(app_data_dir) if running else None
+    if not running and app_data_dir is not None:
+        try:
+            (Path(app_data_dir) / "updates" / INSTALL_PENDING_NAME).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"install_pending": pending, "running_from_updates": running}
 
 
 def pending_download(app_data_dir: Path | None, current_version: str) -> dict[str, object] | None:
@@ -716,6 +746,7 @@ __all__ = [
     "check_for_update",
     "download_update",
     "install_supported",
+    "install_state",
     "is_newer",
     "launch_updater",
     "pending_download",

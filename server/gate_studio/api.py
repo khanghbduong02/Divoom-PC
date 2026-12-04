@@ -84,7 +84,7 @@ from .update import (
     download_update,
     launch_updater,
     pending_download,
-    pending_install,
+    install_state,
     read_update_log,
     running_from_update_folder,
     schedule_app_exit,
@@ -1119,6 +1119,16 @@ def _panels_showing_temperature(theme: Theme) -> set[int]:
 
 def _apply_autostart(state: AppState, enabled: bool) -> bool:
     """Persist the choice and reconcile Windows' Run/StartupApproved state."""
+    if enabled and running_from_update_folder(state.store.data_dir):
+        # The login entry would point into the app-data folder, where the next
+        # update deletes the file. The real install has to be replaced first.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This session is running the downloaded copy. Replace the installed "
+                "file first, then turn on Start with Windows."
+            ),
+        )
     state.config.settings.autostart = enabled
     state.save()
     return set_autostart(enabled)
@@ -1826,8 +1836,7 @@ def create_app(
             "log": read_update_log(store.data_dir),
             "log_path": str(log_path) if log_path else None,
             "pending": pending_download(store.data_dir, __version__),
-            "install_pending": pending_install(store.data_dir),
-            "running_from_updates": running_from_update_folder(store.data_dir),
+            **install_state(store.data_dir),
         }
 
     @app.post("/api/update/download")

@@ -1544,21 +1544,58 @@ def test_update_status_without_a_log(client: TestClient) -> None:
 
 
 def test_update_status_reports_a_pending_install(
-    client: TestClient, store: ConfigStore
+    client: TestClient, store: ConfigStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     marker = store.data_dir / "updates" / "install-pending.json"
     marker.parent.mkdir(parents=True)
     marker.write_text(
-        json.dumps({"version": "0.2.39", "target": "C:\\Apps\\GateThemeStudio.exe"}),
+        json.dumps(
+            {
+                "version": "0.2.39",
+                "target": "C:\\Apps\\GateThemeStudio.exe",
+                "source": "C:\\AppData\\updates\\GateThemeStudio-0.2.39.exe",
+            }
+        ),
         encoding="utf-8",
     )
+    # install_state() asks the update module, not this route's import.
+    monkeypatch.setattr("gate_studio.update.running_from_update_folder", lambda data_dir: True)
 
     body = client.get("/api/update/status").json()
 
     assert body["install_pending"] == {
         "version": "0.2.39",
         "target": "C:\\Apps\\GateThemeStudio.exe",
+        "source": "C:\\AppData\\updates\\GateThemeStudio-0.2.39.exe",
     }
+    assert body["running_from_updates"] is True
+
+
+def test_update_status_clears_a_stale_pending_install(client: TestClient, store: ConfigStore) -> None:
+    marker = store.data_dir / "updates" / "install-pending.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(
+        json.dumps({"version": "0.2.30", "target": "C:\\Apps\\GateThemeStudio.exe"}),
+        encoding="utf-8",
+    )
+
+    body = client.get("/api/update/status").json()
+
+    assert body["install_pending"] is None
+    assert not marker.exists()
+
+
+def test_autostart_refuses_to_point_at_the_fallback_copy(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("gate_studio.api.running_from_update_folder", lambda data_dir: True)
+
+    refused = client.post("/api/system/autostart", json={"enabled": True})
+    assert refused.status_code == 409
+    assert "downloaded copy" in refused.json()["detail"]
+
+    # Turning it off is always safe.
+    assert client.post("/api/system/autostart", json={"enabled": False}).status_code == 200
 
 
 def test_a_second_update_request_is_rejected_while_one_runs(

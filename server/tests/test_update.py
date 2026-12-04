@@ -195,10 +195,55 @@ def test_recover_from_failed_update_marks_a_copy_that_still_fails(
     marker = json.loads((updates / "install-pending.json").read_text(encoding="utf-8"))
     assert marker["version"] == update.__version__
     assert marker["target"] == str(target)
-    assert update.pending_install(tmp_path) == {
-        "version": update.__version__,
-        "target": str(target),
+    pending = update.pending_install(tmp_path)
+    assert pending is not None
+    assert pending["version"] == update.__version__
+    assert pending["target"] == str(target)
+    assert pending["source"].endswith(f"GateThemeStudio-{update.__version__}.exe")
+
+
+def test_install_state_clears_a_stale_marker(tmp_path: Path) -> None:
+    marker = tmp_path / "updates" / "install-pending.json"
+    marker.parent.mkdir()
+    marker.write_text(
+        json.dumps({"version": "9.9.9", "target": "C:\\Apps\\GateThemeStudio.exe"}),
+        encoding="utf-8",
+    )
+
+    # A normal installed app is not "running the downloaded copy", so a leftover
+    # marker from an earlier fallback must not warn forever.
+    state = update.install_state(tmp_path)
+
+    assert state == {"install_pending": None, "running_from_updates": False}
+    assert not marker.exists()
+
+
+def test_install_state_reports_the_fallback_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = tmp_path / "updates" / "install-pending.json"
+    marker.parent.mkdir()
+    marker.write_text(
+        json.dumps(
+            {
+                "version": "9.9.9",
+                "target": "C:\\Apps\\GateThemeStudio.exe",
+                "source": "C:\\AppData\\updates\\GateThemeStudio-9.9.9.exe",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(update, "running_from_update_folder", lambda data_dir: True)
+
+    state = update.install_state(tmp_path)
+
+    assert state["running_from_updates"] is True
+    assert state["install_pending"] == {
+        "version": "9.9.9",
+        "target": "C:\\Apps\\GateThemeStudio.exe",
+        "source": "C:\\AppData\\updates\\GateThemeStudio-9.9.9.exe",
     }
+    assert marker.exists()
 
 
 def test_running_from_update_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

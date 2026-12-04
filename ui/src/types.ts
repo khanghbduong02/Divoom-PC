@@ -183,7 +183,7 @@ export interface UpdateStatus {
   log: string[];
   log_path: string | null;
   pending: { version: string; path: string; size: number } | null;
-  install_pending: { version: string; target: string } | null;
+  install_pending: { version: string; target: string; source: string } | null;
   running_from_updates: boolean;
 }
 

@@ -486,18 +486,26 @@ export default function Settings({ open, onClose }: Props) {
               {manualPath && (
                 <p className="hint">
                   Saved to <code>{manualPath}</code>. Quit Gate Theme Studio from the tray
-                  icon, then run that file to replace this copy. Your panels and settings
-                  stay where they are.
+                  icon, put this file where the old exe is (replace it), then run it. Your
+                  panels and settings stay where they are.
                 </p>
               )}
               {updateStatus?.install_pending && (
                 <p className="hint is-error">
-                  This session is running the downloaded copy of{" "}
-                  {updateStatus.install_pending.version}. The installed file at{" "}
-                  <code>{updateStatus.install_pending.target}</code> is still the old
-                  version and could not be replaced. Use “Save the exe instead”, then quit
-                  and run the saved file in its place so the next start uses the new
-                  version.
+                  This session runs the downloaded copy of{" "}
+                  {updateStatus.install_pending.version}, because the installed file could
+                  not be replaced.{" "}
+                  {updateStatus.install_pending.source ? (
+                    <>
+                      Copy <code>{updateStatus.install_pending.source}</code> over{" "}
+                      <code>{updateStatus.install_pending.target}</code>
+                    </>
+                  ) : (
+                    <>
+                      Replace <code>{updateStatus.install_pending.target}</code>
+                    </>
+                  )}{" "}
+                  and restart. The old version stays installed until then.
                 </p>
               )}
               {updateStatus?.pending && !updateStatus.install_pending && (

@@ -12,7 +12,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from ..models import Layer, Panel, Theme
+from ..models import MAX_NATIVE_ITEMS, Layer, Panel, Theme, is_native_layer
+from ..units import is_temperature
 from . import backgrounds, font, widgets
 
 PANEL_SIZE = 128
@@ -38,12 +39,23 @@ def _draw_layer(
     now: datetime,
     history: History,
     temperature_unit: str,
+    draw_gauge_value: bool = True,
+    draw_unit: bool = True,
 ) -> None:
     if not layer.visible:
         return
     value = values.get(layer.metric) if layer.kind == "metric" else None
     if layer.kind == "metric" and layer.widget == "gauge":
-        widgets.draw_gauge(draw, layer, value, temperature_unit)
+        # The ring stays in the artwork; the value is a live native item.  For
+        # a temperature the degree/unit is artwork even when the value is not.
+        widgets.draw_gauge(
+            draw,
+            layer,
+            value,
+            temperature_unit,
+            draw_value=draw_gauge_value,
+            draw_unit=draw_unit,
+        )
     elif layer.kind == "metric" and layer.widget == "bar":
         widgets.draw_bar(draw, layer, value)
     elif layer.kind == "metric" and layer.widget == "line":
@@ -99,15 +111,39 @@ def render_panel_frames(
             canvas = backgrounds.dim(canvas, background.dim)
 
         draw = ImageDraw.Draw(canvas)
-        for layer in panel.layers:
-            if static_only and (
-                (layer.kind == "metric" and layer.widget == "number")
-                or (layer.kind == "text" and layer.source in ("clock", "date"))
-            ):
+        for index, layer in enumerate(panel.layers):
+            if static_only and is_native_layer(layer):
                 # These become native text items on the device.  Leaving them
                 # out keeps the background free of stale duplicate values.
+                # A temperature's degree and unit are the exception: they are
+                # pixels in the artwork because no Gate font has a ° glyph,
+                # while only the number is a live item.
+                if (
+                    layer.visible
+                    and index + 1 <= MAX_NATIVE_ITEMS
+                    and layer.kind == "metric"
+                    and layer.widget == "number"
+                    and is_temperature(layer.metric)
+                ):
+                    widgets.draw_temperature_unit(
+                        draw,
+                        layer,
+                        values.get(layer.metric),
+                        temperature_unit,
+                    )
                 continue
-            _draw_layer(draw, layer, values, now, history, temperature_unit)
+            _draw_layer(
+                draw,
+                layer,
+                values,
+                now,
+                history,
+                temperature_unit,
+                draw_gauge_value=not static_only,
+                draw_unit=not (
+                    static_only and index + 1 > MAX_NATIVE_ITEMS
+                ),
+            )
         rendered.append((canvas, delay))
     return rendered
 

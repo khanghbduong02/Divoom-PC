@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass
 
 RETRY_SECONDS = 30.0
-LHM_REFRESH_SECONDS = 2.0
+LHM_REFRESH_SECONDS = 1.0
 LHM_DATA_URL = "http://127.0.0.1:8085/data.json"
 LHM_HTTP_TIMEOUT = 1.5
 

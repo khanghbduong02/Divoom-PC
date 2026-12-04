@@ -151,6 +151,23 @@ def report_port_conflict(port: int, silent: bool) -> None:
         print(message)
 
 
+def report_version_conflict(port: int, running: str, silent: bool) -> None:
+    """Refuse to attach to another build that still owns the port."""
+    message = (
+        f"Gate Theme Studio {running} is still running on port {port}.\n\n"
+        f"Quit it from its tray icon (Quit), then start version {__version__} again."
+    )
+    log.error(message)
+    if silent:
+        return
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        ctypes.windll.user32.MessageBoxW(
+            None, message, "Gate Theme Studio", 0x40  # MB_ICONINFORMATION
+        )
+    else:
+        print(message)
+
+
 class LocalApi:
     """Tiny client the tray menu uses to talk to its own agent."""
 
@@ -234,8 +251,13 @@ def main(argv: list[str] | None = None) -> None:
     if update_restart and args.silent:
         log.info("restart from an update detected; reopening the editor")
 
-    status, _version = wait_for_agent(args.port, token)
+    status, running_version = wait_for_agent(args.port, token)
     if status == "ours":
+        if running_version and running_version != __version__:
+            # Attaching would open the old editor and silently keep running old
+            # code, so a new build would look like it changed nothing.
+            report_version_conflict(args.port, running_version, silent=args.silent)
+            return
         print("Gate Theme Studio is already running — opening the editor.")
         if open_editor:
             webbrowser.open(url)
@@ -244,10 +266,11 @@ def main(argv: list[str] | None = None) -> None:
         report_port_conflict(args.port, silent=args.silent)
         return
 
-    # A packaged build keeps itself registered at login; source checkouts do not
-    # touch the registry unless the user flips the switch in Settings.
-    if getattr(sys, "frozen", False) and config.settings.autostart and not args.no_autostart:
-        desktop.set_autostart(True)
+    # A packaged build makes Windows match the saved choice in both directions;
+    # source checkouts do not touch the registry unless the user flips the
+    # switch in Settings.
+    if getattr(sys, "frozen", False) and not args.no_autostart:
+        desktop.set_autostart(config.settings.autostart)
 
     # An installed helper is started even when the app itself was launched at
     # login.  Only a normal windowed launch may show the one-time UAC prompt.

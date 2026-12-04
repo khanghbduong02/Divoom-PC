@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Layer, MetricKey } from "../types";
-import { METRICS, metricMeta } from "../types";
+import { METRICS, layerLabel } from "../types";
 import { ChevronIcon, EyeIcon, TrashIcon } from "./icons";
 
 interface Props {
@@ -12,19 +12,6 @@ interface Props {
   onMove: (layerId: string, direction: -1 | 1) => void;
   onAddMetric: (metric: MetricKey) => void;
   onAddText: () => void;
-}
-
-function label(layer: Layer): string {
-  if (layer.kind === "text") {
-    if (layer.source === "clock") return "Clock";
-    if (layer.source === "date") return "Date";
-    return layer.text || "Text";
-  }
-  const meta = metricMeta(layer.metric);
-  if (layer.widget === "bar") return `${meta.label} bar`;
-  if (layer.widget === "gauge") return `${meta.label} gauge`;
-  if (layer.widget === "line") return `${meta.label} graph`;
-  return meta.label;
 }
 
 function detail(layer: Layer): string {
@@ -84,7 +71,7 @@ export default function LayerList({
           {layers.map((layer, index) => (
             <li key={layer.id} className={layer.id === selectedId ? "is-selected" : ""}>
               <button type="button" className="layer-main" onClick={() => onSelect(layer.id)}>
-                <span className="layer-name">{label(layer)}</span>
+                <span className="layer-name">{layerLabel(layer)}</span>
                 <span className="layer-detail">{detail(layer)}</span>
               </button>
               <div className="layer-tools">

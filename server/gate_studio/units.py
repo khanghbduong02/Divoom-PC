@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from .models import Layer
-
-TEMPERATURE_METRICS: frozenset[str] = frozenset({"cpu_temp", "gpu_temp"})
+from .models import TEMPERATURE_METRICS, Layer
 
 
+#: Re-exported: ``is_temperature`` says whether a reading is a temperature.
 def is_temperature(metric: str) -> bool:
     return metric in TEMPERATURE_METRICS
 

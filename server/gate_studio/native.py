@@ -9,6 +9,7 @@ The device can update those items without re-drawing the whole panel.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,8 +18,9 @@ from pathlib import Path
 from PIL import Image
 
 from .config import ConfigStore
-from .models import Layer, Panel
-from .render import widgets
+from .models import MAX_NATIVE_ITEMS, Layer, Panel, is_native_layer
+from .render import font as glyphs, widgets
+from .units import is_temperature
 
 
 @dataclass(frozen=True)
@@ -27,43 +29,135 @@ class NativePanel:
 
     panel: int
     background_name: str
+    #: fingerprint of the artwork that background holds, so identical redraws
+    #: do not make the panel reload for nothing
+    digest: str = ""
+    #: monotonic clock when this artwork was last installed on the device
+    installed_at: float = 0.0
 
 
 def dynamic_layers(panel: Panel) -> list[tuple[int, Layer]]:
-    """Layers that can be represented by native item-list text updates."""
-    result: list[tuple[int, Layer]] = []
-    for index, layer in enumerate(panel.layers):
-        if not layer.visible:
-            continue
-        if layer.kind == "metric" and layer.widget == "number":
-            result.append((index, layer))
-        elif layer.kind == "text" and layer.source in ("clock", "date"):
-            result.append((index, layer))
-    return result
+    """Layers the Gate can update as native items on every push.
+
+    That includes metric numbers, including temperatures, and gauge values:
+    the ring stays in the artwork, the number inside it is an item.  A
+    temperature's degree and unit are artwork, so only its number is live.
+    Static labels, bars and line graphs are artwork only.
+    """
+    return [
+        (index, layer)
+        for index, layer in enumerate(panel.layers)
+        if layer.visible
+        and (
+            is_native_layer(layer)
+            or (layer.kind == "metric" and layer.widget == "gauge")
+        )
+    ]
 
 
-_FONT_WIDTHS = {80: 5, 42: 7}
-_FONT_HEIGHTS = {80: 7, 42: 9}
+def snapshot_layers(panel: Panel) -> list[Layer]:
+    """Visible metric widgets that stay baked into the hosted artwork.
+
+    Bars, gauge rings and history graphs are pixels, so they only change when
+    the background is re-rendered.  A gauge's value is a live item on top of
+    that ring.  A temperature's number is live too; its degree and unit are
+    baked alongside the ring or text box, because no Gate font has a ° glyph.
+    """
+    return [
+        layer
+        for layer in panel.layers
+        if layer.visible
+        and layer.kind == "metric"
+        and layer.widget in ("bar", "gauge", "line")
+    ]
+
+
+#: Device faces, from Divoom's own font catalogue (``GetTimeDialFontList``),
+#: as (advance width, glyph height).  80 is the 5x7 face that matches the
+#: editor's bitmap font, so live numbers, temperatures, percentages and clocks
+#: keep the editor's proportions.  42 is the 7x9 face that also has the '.'
+#: glyph, used for decimals and dates.
+_FONTS: dict[int, tuple[int, int]] = {80: (5, 7), 42: (7, 9)}
+
+#: Device faces for a temperature's *number*.  The degree and unit are baked
+#: into the artwork, so these faces only need digits (and '.' for decimals);
+#: using the Gate's temperature faces keeps oversized temperatures oversized
+#: while the unit is painted by the editor's own font, ° included.
+_TEMPERATURE_FACES: tuple[tuple[int, int, int], ...] = (
+    (526, 5, 7),
+    (420, 14, 13),
+    (448, 19, 23),
+    (522, 24, 32),
+)
+
+#: A decimal temperature needs a '.' glyph, which the 5x7 face lacks.  42 is
+#: the small 7x9 face that has one; 420 is the larger temperature face that does.
+_TEMPERATURE_DECIMAL_FACES: tuple[tuple[int, int, int], ...] = (
+    (42, 7, 9),
+    (420, 14, 13),
+    (420, 14, 13),
+    (420, 14, 13),
+)
+
+#: Faces for a gauge's live percent value: 80 matches the editor at scale 1,
+#: 170 is the 9x10 general face, and 32 is the 16x16 bitmap for larger gauges.
+_GAUGE_FACES: tuple[tuple[int, int, int], ...] = (
+    (80, 5, 7),
+    (170, 9, 10),
+    (32, 16, 16),
+)
+
+#: A decimal gauge value needs a '.' glyph, which the 5x7 face 80 lacks.  42 is
+#: the small 7x9 face that has one; 170 and 32 already carry it.
+_GAUGE_DECIMAL_FACES: tuple[tuple[int, int, int], ...] = (
+    (42, 7, 9),
+    (170, 9, 10),
+    (32, 16, 16),
+)
+
+
+def _face_for(faces: tuple[tuple[int, int, int], ...], scale: int) -> tuple[int, int, int]:
+    """The face for an editor text scale, clamped to the faces we know."""
+    return faces[max(0, min(len(faces) - 1, int(scale) - 1))]
+
+
+def _temperature_face(layer: Layer, scale: int) -> tuple[int, int, int]:
+    """The digit face for a temperature; its unit is baked, not a glyph."""
+    faces = (
+        _TEMPERATURE_DECIMAL_FACES if layer.decimals > 0 else _TEMPERATURE_FACES
+    )
+    return _face_for(faces, scale)
+
+
+def _aligned_x(layer: Layer, width: int) -> int:
+    """Left edge of a device text block inside its layer box."""
+    x = int(layer.x)
+    if layer.align == "center":
+        x += (int(layer.w) - width) // 2
+    elif layer.align == "right":
+        x += int(layer.w) - width
+    return x
+
+# Divoom clips type-22 glyphs from the bottom when Textheight is smaller than
+# the rendered face height.  These faces need a little more room than their
+# nominal grid, which is how a letter at the end of a value used to disappear.
+# The vendor examples and the Times Gate API notes use 16 for every small face.
+_NATIVE_TEXT_HEIGHT = 16
+
+#: Extra room after the estimated text width.  A type-22 item truncates (it does
+#: not scroll) when the device measures the string wider than ``TextWidth``, and
+#: a vector face advances a little more than its glyph grid, so the last
+#: character is the first thing to go.
+_TEXT_WIDTH_SLACK = 24
 
 
 def _font_for(layer: Layer) -> int:
-    # The editor's bitmap font is 5x7.  Font 80 is the matching 5x7 face.
-    # Font 42 (7x9) has the '.' glyph that font 80 lacks, so use it for
-    # decimal values and dates.
+    # Decimals and dates need the '.' glyph, which only the 7x9 face has.
     if layer.kind == "metric" and layer.decimals > 0:
         return 42
     if layer.kind == "text" and layer.source == "date":
         return 42
     return 80
-
-
-def _device_text(text: str) -> str:
-    """Keep units inside the charsets of the small device fonts."""
-    return text.replace("°C", "C").replace("°F", "F").replace("°", "")
-
-
-def _align_for(layer: Layer) -> int:
-    return {"left": 1, "center": 3, "right": 5}[layer.align]
 
 
 def build_items(
@@ -74,34 +168,85 @@ def build_items(
 ) -> list[dict[str, object]]:
     """Build the dynamic ``ItemList`` for one panel.
 
-    Labels and graphs stay in the background. Numbers, clock and date are
-    native text items, so changing them does not load or clear the screen.
+    Labels, gauge rings, bars and graphs stay in the background.  Numbers,
+    temperatures, gauge values, clocks and dates are items, so changing them
+    does not reload the screen.
     """
     items: list[dict[str, object]] = []
     for index, layer in dynamic_layers(panel):
         text_id = index + 1
-        if text_id > 39:
-            # SendHttpItemList accepts IDs 1..39 on this firmware.
+        if text_id > MAX_NATIVE_ITEMS:
             continue
-        text = widgets.text_for(
-            layer,
-            values.get(layer.metric) if layer.kind == "metric" else None,
-            now,
-            temperature_unit,
-        )
-        text = _device_text(text)
-        if not text:
-            continue
-        font = _font_for(layer)
-        font_width = _FONT_WIDTHS[font]
-        font_height = _FONT_HEIGHTS[font]
-        width = max(1, font_width * len(text) + 2)
-        x = int(layer.x)
-        if layer.align == "center":
-            x += (int(layer.w) - width) // 2
-        elif layer.align == "right":
-            x += int(layer.w) - width
-        y = int(layer.y) + max(0, (int(layer.h) - font_height) // 2)
+        value = values.get(layer.metric) if layer.kind == "metric" else None
+        if layer.kind == "metric" and layer.widget == "gauge":
+            # The ring is baked into the artwork; only its value is an item.
+            # A temperature's degree and unit are baked with the ring too, so
+            # the item is right-aligned against that suffix.
+            if is_temperature(layer.metric):
+                plan = widgets.gauge_temperature_layout(
+                    layer, value, temperature_unit
+                )
+                if plan is None:
+                    continue
+                text = plan.number
+                font, font_width, font_height = _temperature_face(
+                    layer, plan.number_scale
+                )
+                text_width = min(128, font_width * len(text))
+                gap = max(1, plan.scale)
+                x = plan.unit_x - gap - text_width
+                y = plan.y + round(
+                    (glyphs.text_height(plan.scale) - font_height) / 2
+                )
+            else:
+                editor_text = widgets.format_value(value, layer, temperature_unit)
+                layout = widgets.gauge_text_layout(layer, editor_text)
+                if layout is None:
+                    continue
+                scale, cx, cy, _width, _height = layout
+                text = editor_text.upper()
+                if not text:
+                    continue
+                faces = _GAUGE_DECIMAL_FACES if layer.decimals > 0 else _GAUGE_FACES
+                font, font_width, font_height = _face_for(faces, scale)
+                text_width = min(128, font_width * len(text))
+                x = round(cx - text_width / 2)
+                y = round(cy - font_height / 2)
+        elif layer.kind == "metric" and is_temperature(layer.metric):
+            # The number is live; the degree and unit are baked in the artwork,
+            # so it is right-aligned against that suffix.  The Gate's own
+            # temperature faces keep oversized readings oversized without ever
+            # asking a device font for a ° or a c/f unit glyph.
+            plan = widgets.number_temperature_layout(layer, value, temperature_unit)
+            text = plan.number
+            if not text:
+                continue
+            font, font_width, font_height = _temperature_face(
+                layer, plan.number_scale
+            )
+            text_width = min(128, font_width * len(text))
+            gap = max(1, plan.scale)
+            x = plan.unit_x - gap - text_width
+            y = int(layer.y) + max(0, (int(layer.h) - font_height) // 2)
+        else:
+            text = widgets.text_for(
+                layer,
+                value,
+                now,
+                temperature_unit,
+            )
+            # the small device faces carry uppercase letters only
+            text = text.upper()
+            if not text:
+                continue
+            font = _font_for(layer)
+            font_width, font_height = _FONTS[font]
+            text_width = min(128, font_width * len(text))
+            x = _aligned_x(layer, text_width)
+            y = int(layer.y) + max(0, (int(layer.h) - font_height) // 2)
+        # Place the text ourselves and always left-align inside a box with
+        # slack.  Letting the firmware centre it inside an exact-width box
+        # introduced a pixel of drift and could truncate a wide glyph.
         items.append(
             {
                 "TextId": text_id,
@@ -110,15 +255,24 @@ def build_items(
                 "y": y,
                 "dir": 0,
                 "font": font,
-                "TextWidth": width,
-                "Textheight": font_height,
+                "TextWidth": min(128, text_width + _TEXT_WIDTH_SLACK),
+                "Textheight": max(_NATIVE_TEXT_HEIGHT, font_height),
                 "TextString": text,
                 "speed": 0,
-                "align": _align_for(layer),
+                "align": 1,
                 "color": layer.color,
             }
         )
     return items
+
+
+def frames_digest(frames: list[tuple[Image.Image, int]]) -> str:
+    """Fingerprint of rendered frames, so identical artwork is not re-uploaded."""
+    digest = hashlib.sha1()
+    for image, delay in frames:
+        digest.update(str(delay).encode())
+        digest.update(image.convert("RGB").tobytes())
+    return digest.hexdigest()
 
 
 def setup_items(
@@ -126,15 +280,20 @@ def setup_items(
     values: dict[str, float | None],
     now: datetime,
     temperature_unit: str = "c",
+    variant: str = "",
 ) -> list[dict[str, object]]:
     """Items for a ``NewFlag: 1`` setup call, with the required throwaway first item.
 
     The first type-22 item is dropped by the device when ``BackgroudGif`` is
-    present.  A harmless leading item absorbs that firmware quirk.
+    present.  A harmless leading item absorbs that firmware quirk.  ``variant``
+    is folded into that throwaway string so a refresh never sends a byte-identical
+    item list: a firmware that skips an unchanged list would then keep showing
+    the old background.
     """
     items = build_items(panel, values, now, temperature_unit)
-    if not items:
-        return []
+    # A panel with no live text (only baked gauges/labels) still needs one item
+    # in the list for the firmware to accept the background.  The dummy is the
+    # throwaway first item required with ``BackgroudGif``; it never renders.
     used = {int(item["TextId"]) for item in items}
     dummy_id = next((value for value in range(1, 40) if value not in used), None)
     if dummy_id is None:
@@ -150,7 +309,7 @@ def setup_items(
         "Textheight": 16,
         # Non-empty so the firmware really counts it as the throwaway first
         # item; the colour makes it invisible if it is not dropped.
-        "TextString": ".",
+        "TextString": "." + variant[:4],
         "speed": 0,
         "align": 1,
         "color": panel.background.color,
@@ -172,9 +331,6 @@ def save_background(
     Animated backgrounds keep their frame delays and loop forever.
     """
     store.ensure_dirs()
-    for old in store.media_dir.glob(f"native-{theme_id[:10]}-{panel}-*.gif"):
-        with contextlib.suppress(OSError):
-            old.unlink()
     name = f"native-{theme_id[:10]}-{panel}-{uuid.uuid4().hex[:6]}.gif"
     path: Path = store.media_path(name)
     images = image if isinstance(image, list) else [image]
@@ -205,3 +361,17 @@ def save_background(
         disposal=2,
     )
     return name
+
+
+def prune_backgrounds(store: ConfigStore, theme_id: str, panel: int, keep: str) -> None:
+    """Delete older native backgrounds for one panel, keeping ``keep``.
+
+    Call this only after the device accepted the new artwork: deleting first
+    would leave the Gate fetching a file that no longer exists if the send
+    failed.
+    """
+    for old in store.media_dir.glob(f"native-{theme_id[:10]}-{panel}-*.gif"):
+        if old.name == keep:
+            continue
+        with contextlib.suppress(OSError):
+            old.unlink()

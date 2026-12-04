@@ -38,6 +38,19 @@ export function metricMeta(key: MetricKey): MetricMeta {
   return METRICS.find((metric) => metric.key === key) ?? METRICS[0];
 }
 
+export function layerLabel(layer: Layer): string {
+  if (layer.kind === "text") {
+    if (layer.source === "clock") return "Clock";
+    if (layer.source === "date") return "Date";
+    return layer.text || "Text";
+  }
+  const meta = metricMeta(layer.metric);
+  if (layer.widget === "bar") return `${meta.label} bar`;
+  if (layer.widget === "gauge") return `${meta.label} gauge`;
+  if (layer.widget === "line") return `${meta.label} graph`;
+  return meta.label;
+}
+
 export function formatMetricValue(value: number | null | undefined, metric: MetricMeta): string {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) {
     return "—";
@@ -138,6 +151,7 @@ export interface Settings {
   external_check_interval: number;
   autostart: boolean;
   temperature_unit: "c" | "f";
+  artwork_refresh: number;
 }
 
 export interface SystemInfo {

@@ -46,8 +46,27 @@ from .device import (
 )
 from .device.discovery import local_prefixes
 from .library import SavedLibrary
-from .models import AppConfig, AppSettings, Background, DeviceConfig, Panel, PausedPanel, Theme
-from .native import NativePanel, build_items, save_background, setup_items
+from .models import (
+    MAX_NATIVE_ITEMS,
+    AppConfig,
+    AppSettings,
+    Background,
+    DeviceConfig,
+    Panel,
+    PausedPanel,
+    Theme,
+    is_native_layer,
+)
+from .units import is_temperature
+from .native import (
+    NativePanel,
+    build_items,
+    frames_digest,
+    prune_backgrounds,
+    save_background,
+    setup_items,
+    snapshot_layers,
+)
 from .panel_exchange import (
     MAX_PANEL_FILE_BYTES,
     build_panel_export,
@@ -122,6 +141,12 @@ class AppState:
         self.last_error: dict[str, object] | None = None
         #: native item-list layouts currently installed on the device
         self.native_layouts: dict[int, NativePanel] = {}
+        #: when the hosted artwork (gauge rings, bars and graphs) was refreshed
+        self.native_setup_at = 0.0
+        #: consecutive failed text pushes; a single one must not rebuild panels
+        self.native_failures = 0
+        self.native_failure_since = 0.0
+        self.native_rebuild_at = 0.0
 
         # screens another app changed; persisted so a restart cannot overwrite them
         self._pause_lock = Lock()
@@ -221,6 +246,7 @@ class AppState:
         # may have forgotten them while the config was being changed.
         self.last_frames.clear()
         self.native_layouts.clear()
+        self.native_setup_at = 0.0
         self.external_snapshot = None
         self._watch_next = 0.0
 
@@ -259,6 +285,7 @@ class AppState:
         """
         self.device_online = False
         self.native_layouts.clear()
+        self.native_setup_at = 0.0
         self.last_frames.clear()
         if self.config.settings.restore_on_start:
             self.takeover_pending = True
@@ -402,6 +429,12 @@ class AppState:
                 for index in indices:
                     if self.paused_panels.pop(index, None) is not None:
                         self.last_frames.pop(index, None)
+                        # Its background may not have survived the pause (the
+                        # Gate could have rebooted, or a setup may have dropped
+                        # it).  Drop only this layout; the push loop re-installs
+                        # it, and the other panels keep updating without a
+                        # full reload.
+                        self.native_layouts.pop(index, None)
                         changed = True
                 if changed:
                     self._save_pauses_locked()
@@ -530,6 +563,7 @@ class SettingsPatch(BaseModel):
     external_check_interval: float | None = Field(default=None, ge=2, le=60)
     autostart: bool | None = None
     temperature_unit: Literal["c", "f"] | None = None
+    artwork_refresh: int | None = Field(default=None, ge=0, le=3600)
 
 
 class PanelPauseRequest(BaseModel):
@@ -650,7 +684,10 @@ def _active_native_panels(state: AppState, theme: Theme, requested: list[int] | 
         if 0 <= index < len(theme.panels)
         and index not in paused
         and not _is_empty_panel(theme.panels[index])
-        and bool(build_items(theme.panels[index], {}, datetime.now()))
+        and (
+            bool(build_items(theme.panels[index], {}, datetime.now()))
+            or bool(snapshot_layers(theme.panels[index]))
+        )
     ]
 
 
@@ -672,12 +709,44 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
     values = state.collector.snapshot()
     now = datetime.now()
     rendered = _render_theme_frames(state, theme, static_only=True)
-    transport = state.transport()
-    layouts: dict[int, NativePanel] = {}
+    # Applying one panel must not forget the item layouts of the other native
+    # panels: they still need their text updates on every push.  Keep only
+    # layouts that are still active, so a deleted or paused panel is dropped.
+    target_set = set(targets)
+    still_active = set(
+        _active_native_panels(
+            state, theme, list(range(len(theme.panels)))
+        )
+    )
+    layouts: dict[int, NativePanel] = {
+        index: layout
+        for index, layout in state.native_layouts.items()
+        if index not in target_set and index in still_active
+    }
     with state.frame_lock:
         try:
+            transport = state.transport()
             for index in targets:
                 frames = rendered[index]
+                digest = frames_digest(frames)
+                current = state.native_layouts.get(index)
+                # A text push proves the device accepts items, not that its
+                # hosted background survived a silent reboot.  Re-install even
+                # a live panel's unchanged artwork now and then so it cannot
+                # stay as text on black.
+                stale = (
+                    current is not None
+                    and current.installed_at > 0
+                    and state.config.settings.artwork_refresh > 0
+                    and time.monotonic() - current.installed_at
+                    >= NATIVE_REINSTALL_SECONDS
+                )
+                if current is not None and current.digest == digest and not stale:
+                    # The device already shows these exact pixels.  Re-sending
+                    # the artwork would reload the panel for nothing, so keep
+                    # the installed background and just refresh the text below.
+                    layouts[index] = current
+                    continue
                 name = save_background(
                     state.store,
                     theme.id,
@@ -696,19 +765,48 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
                     values,
                     now,
                     state.config.settings.temperature_unit,
+                    variant=digest[:4],
                 )
-                transport.send_item_list(
+                try:
+                    transport.send_item_list(
+                        index,
+                        items,
+                        background_gif=url,
+                        new_flag=True,
+                    )
+                except DeviceError:
+                    # Drop the file this attempt wrote: the device is still
+                    # showing the previous artwork, which must keep being
+                    # served, and an unreachable Gate must not leave a new
+                    # GIF behind every two seconds.
+                    with contextlib.suppress(OSError):
+                        state.store.media_path(name).unlink()
+                    raise
+                # The device accepted the new artwork, so the old file it may
+                # still have cached can go.
+                prune_backgrounds(state.store, theme.id, index, name)
+                layouts[index] = NativePanel(
+                    panel=index,
+                    background_name=name,
+                    digest=digest,
+                    installed_at=time.monotonic(),
+                )
+                # The log shows exactly which values the device received, so a
+                # real session proves the artwork carries no stale numbers.
+                log.info(
+                    "native panel %d: %s, %d text item(s): %s",
                     index,
-                    items,
-                    background_gif=url,
-                    new_flag=True,
+                    name,
+                    len(items),
+                    " ".join(str(item["TextString"]) for item in items),
                 )
-                layouts[index] = NativePanel(panel=index, background_name=name)
         except DeviceError as exc:
             state.last_error = exc.as_dict()
             state.native_layouts.clear()
+            state.native_setup_at = 0.0
             return False
         state.native_layouts = layouts
+        state.native_setup_at = time.monotonic()
         state.last_push_at = time.time()
         state.last_error = None
         state.last_replies = [
@@ -721,6 +819,186 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
             for index, layout in layouts.items()
         ]
         return bool(layouts)
+
+
+#: Every native panel's unchanged artwork is re-installed this often: a text
+#: push proves the items were accepted, not that the hosted background survived
+#: a silent reboot.  Only used while the user has artwork refreshes enabled.
+NATIVE_REINSTALL_SECONDS = 600.0
+
+#: Failed text pushes before the artwork is rebuilt.  One dropped request is a
+#: Wi-Fi hiccup, not a reboot: re-sending the background for it would make the
+#: Gate flash its Loading screen for nothing.  A streak must also last this long
+#: and rebuilds are rate-limited, so one permanently failing panel cannot turn
+#: into a rebuild loop that flashes every few seconds.
+NATIVE_FAILURE_LIMIT = 3
+NATIVE_FAILURE_SECONDS = 8.0
+NATIVE_REBUILD_COOLDOWN = 60.0
+
+
+def _native_safety_due(state: AppState, index: int) -> bool:
+    """Whether an unchanged panel is due for the periodic safety re-install."""
+    if state.config.settings.artwork_refresh <= 0:
+        return False
+    layout = state.native_layouts.get(index)
+    installed_at = getattr(layout, "installed_at", 0.0)
+    return (
+        installed_at > 0
+        and time.monotonic() - installed_at >= NATIVE_REINSTALL_SECONDS
+    )
+
+
+def _native_refresh_panels(state: AppState) -> list[int]:
+    """Active native panels whose artwork contains baked bars, graphs or gauge rings."""
+    paused = state.paused_indices()
+    panels = state.applied_theme.panels
+    return [
+        index
+        for index in state.native_layouts
+        if index not in paused
+        and 0 <= index < len(panels)
+        and bool(snapshot_layers(panels[index]))
+    ]
+
+
+def _native_safety_panels(state: AppState) -> list[int]:
+    """Panels whose unchanged artwork is due for a safety re-install."""
+    paused = state.paused_indices()
+    panels = state.applied_theme.panels
+    return [
+        index
+        for index in state.native_layouts
+        if index not in paused
+        and 0 <= index < len(panels)
+        and _native_safety_due(state, index)
+    ]
+
+
+def _missing_native_panels(state: AppState) -> list[int]:
+    """Active native panels that have no item layout installed yet."""
+    active = _active_native_panels(
+        state, state.applied_theme, list(range(len(state.applied_theme.panels)))
+    )
+    return [index for index in active if index not in state.native_layouts]
+
+
+def _native_background_due(state: AppState) -> bool:
+    """Whether a panel with baked bars/graphs or gauge rings needs fresh artwork."""
+    if not state.native_layouts or state.native_setup_at <= 0:
+        return False
+    interval = state.config.settings.artwork_refresh
+    if interval <= 0:
+        # Fixed image: only Apply redraws the artwork, so the Gate never shows
+        # its Loading screen on its own.
+        return False
+    if time.monotonic() - state.native_setup_at < interval:
+        return False
+    return bool(_native_refresh_panels(state))
+
+
+def _panels_showing_temperature(theme: Theme) -> set[int]:
+    """Panels whose artwork carries a baked °C/°F suffix."""
+    return {
+        index
+        for index, panel in enumerate(theme.panels)
+        if any(
+            layer.visible
+            and layer_index + 1 <= MAX_NATIVE_ITEMS
+            and layer.kind == "metric"
+            and layer.widget in ("number", "gauge")
+            and is_temperature(layer.metric)
+            for layer_index, layer in enumerate(panel.layers)
+        )
+    }
+
+
+def _apply_autostart(state: AppState, enabled: bool) -> bool:
+    """Persist the choice and reconcile Windows' Run/StartupApproved state."""
+    state.config.settings.autostart = enabled
+    state.save()
+    return set_autostart(enabled)
+
+
+def _drop_temperature_layouts(state: AppState) -> None:
+    """Make panels with a baked °C/°F re-install their artwork.
+
+    The unit setting changes pixels, not just text, so only the panels that
+    actually show a temperature are dropped; the others keep their layout and
+    do not flash.
+    """
+    changed = _panels_showing_temperature(state.applied_theme)
+    keep = {
+        index: layout
+        for index, layout in state.native_layouts.items()
+        if index not in changed
+    }
+    if keep != state.native_layouts:
+        state.native_layouts = keep
+        state.native_setup_at = 0.0
+
+
+def _panel_has_live_text(panel: Panel) -> bool:
+    """Whether this panel gets a text update on every push.
+
+    A gauge counts: its ring is artwork, but the value inside it is an item.
+    """
+    return any(
+        layer.visible
+        and (
+            is_native_layer(layer)
+            or (layer.kind == "metric" and layer.widget == "gauge")
+        )
+        for layer in panel.layers
+    )
+
+
+def _note_native_failure(state: AppState) -> bool:
+    """Count a failed text push; True when the device should be rebuilt."""
+    now = time.monotonic()
+    if state.native_failures == 0:
+        state.native_failure_since = now
+    state.native_failures += 1
+    if state.native_failures < NATIVE_FAILURE_LIMIT:
+        return False
+    if now - state.native_failure_since < NATIVE_FAILURE_SECONDS:
+        return False
+    if now - state.native_rebuild_at < NATIVE_REBUILD_COOLDOWN:
+        return False
+    state.native_failures = 0
+    state.native_failure_since = 0.0
+    state.native_rebuild_at = now
+    return True
+
+
+def _note_native_success(state: AppState) -> None:
+    state.native_failures = 0
+    state.native_failure_since = 0.0
+
+
+def _refresh_native_background(state: AppState) -> bool:
+    """Re-render the baked bars/graphs and gauge rings, preserving text layouts.
+
+    A no-target setup is not a device failure: paused panels must stay paused
+    and must not make the app take the screens back from the Divoom app.
+    """
+    due = _native_refresh_panels(state)
+    previous = dict(state.native_layouts)
+    if due and _setup_native(state, state.applied_theme, due):
+        # Keep only the text-only layouts that were not part of this refresh;
+        # a panel that lost all live text must not linger in the map.
+        keep = {
+            index: layout
+            for index, layout in previous.items()
+            if index not in due
+            and 0 <= index < len(state.applied_theme.panels)
+            and _panel_has_live_text(state.applied_theme.panels[index])
+        }
+        state.native_layouts = {**keep, **state.native_layouts}
+        return True
+    if state.last_error is not None:
+        state.note_device_offline()
+        state.maybe_rediscover()
+    return False
 
 
 def _update_native(state: AppState) -> bool:
@@ -741,6 +1019,11 @@ def _update_native(state: AppState) -> bool:
                 now,
                 state.config.settings.temperature_unit,
             )
+            if not items:
+                # A panel that only has a bar or graph has no text to update.
+                # Sending an empty list makes the device reject the request,
+                # so leave its background alone.
+                continue
             transport.send_item_list(index, items)
     except DeviceError as exc:
         state.last_error = exc.as_dict()
@@ -908,16 +1191,83 @@ def _push_loop(state: AppState) -> None:
                         ):
                             state.device_online = True
                             state.takeover_pending = False
+                            _note_native_success(state)
                             state.last_push_at = time.time()
                             continue
                         if state.last_error is not None:
                             state.note_device_offline()
                             state.maybe_rediscover()
+                            state._next_push = time.monotonic() + max(
+                                3.0, settings.push_interval
+                            )
+                    if state.native_layouts:
+                        # A pause/resume or a partial Apply can leave an active
+                        # native panel without a layout.  Re-install it so its
+                        # live values do not freeze until the next full Apply.
+                        missing = _missing_native_panels(state)
+                        if missing and _setup_native(
+                            state, state.applied_theme, missing
+                        ):
+                            state.device_online = True
+                            state.takeover_pending = False
+                            _note_native_success(state)
+                            state.last_push_at = time.time()
+                            continue
+                        if state.last_error is not None:
+                            state.note_device_offline()
+                            state.maybe_rediscover()
+                            state._next_push = time.monotonic() + max(
+                                3.0, settings.push_interval
+                            )
+                            state.last_push_at = time.time()
+                            continue
+                    if state.native_layouts:
+                        # The ten-minute safety timer is independent of the
+                        # artwork interval: a clock/temp-only panel must not
+                        # wait an hour for its reboot recovery just because the
+                        # user chose a long artwork interval.
+                        stale = _native_safety_panels(state)
+                        if stale and _setup_native(
+                            state, state.applied_theme, stale
+                        ):
+                            state.device_online = True
+                            state.takeover_pending = False
+                            _note_native_success(state)
+                            state.last_push_at = time.time()
+                            continue
+                        if state.last_error is not None:
+                            state.note_device_offline()
+                            state.maybe_rediscover()
+                            state._next_push = time.monotonic() + max(
+                                3.0, settings.push_interval
+                            )
+                            state.last_push_at = time.time()
+                            continue
+                    if state.native_layouts and _native_background_due(state):
+                        # Bars, graphs and gauge rings are baked into the
+                        # hosted GIF; their shape refreshes on the slower
+                        # artwork interval.  Temperatures and gauge values are
+                        # text items sent on every push.  A no-target no-error
+                        # refresh falls through to normal text updates instead
+                        # of starving them.
+                        if _refresh_native_background(state):
+                            state.device_online = True
+                            state.takeover_pending = False
+                            _note_native_success(state)
+                            state.last_push_at = time.time()
+                            continue
+                        if state.last_error is not None:
+                            state.last_push_at = time.time()
+                            continue
                     if state.native_layouts:
                         if _update_native(state):
                             state.device_online = True
                             state.takeover_pending = False
-                        else:
+                            _note_native_success(state)
+                        elif _note_native_failure(state):
+                            # Only a device that keeps failing is treated as
+                            # rebooted; a single dropped request must not cost
+                            # the panel a full artwork reload.
                             state.note_device_offline()
                             state.maybe_rediscover()
                     # Do not fall back to a JPEG upload here: that is what
@@ -1037,6 +1387,7 @@ def create_app(
         if state.config.settings.restore_on_start:
             state.resume_external_pauses()
         state.native_layouts.clear()
+        state.native_setup_at = 0.0
         if state.config.device.configured:
             # PicIDs must start clean once per process or panels stay on
             # "loading", but a slow/asleep device must not hold up startup.
@@ -1095,10 +1446,12 @@ def create_app(
         if patch.native_stats is not None:
             settings.native_stats = patch.native_stats
             state.native_layouts.clear()
+            state.native_setup_at = 0.0
             state.last_error = None
         if patch.restore_on_start is not None:
             settings.restore_on_start = patch.restore_on_start
             state.native_layouts.clear()
+            state.native_setup_at = 0.0
             if patch.restore_on_start:
                 state.resume_external_pauses()
         if patch.external_watch is not None:
@@ -1113,13 +1466,23 @@ def create_app(
         if patch.allow_lan is not None and patch.allow_lan != settings.allow_lan:
             settings.allow_lan = patch.allow_lan
             state.native_layouts.clear()
+            state.native_setup_at = 0.0
             state.last_error = None
             restart_required = True
         if patch.temperature_unit is not None:
-            settings.temperature_unit = patch.temperature_unit
-        if patch.autostart is not None and patch.autostart != settings.autostart:
-            settings.autostart = patch.autostart
-            set_autostart(patch.autostart)
+            if settings.temperature_unit != patch.temperature_unit:
+                settings.temperature_unit = patch.temperature_unit
+                # The degree and unit are baked into the panel image, so a
+                # temperature panel must fetch a new one before the change
+                # shows.  Other panels are not touched.
+                _drop_temperature_layouts(state)
+        if patch.artwork_refresh is not None:
+            settings.artwork_refresh = patch.artwork_refresh
+        if patch.autostart is not None and (
+            settings.autostart != patch.autostart
+            or autostart_enabled() != patch.autostart
+        ):
+            _apply_autostart(state, patch.autostart)
         state.save()
         return {
             "settings": AppSettings.model_validate(settings.model_dump()).model_dump(),
@@ -1165,10 +1528,8 @@ def create_app(
 
     @app.post("/api/system/autostart")
     def set_autostart_state(body: AutostartRequest) -> dict[str, object]:
-        state.config.settings.autostart = body.enabled
-        state.save()
         return {
-            "autostart": set_autostart(body.enabled),
+            "autostart": _apply_autostart(state, body.enabled),
             "supported": autostart_supported(),
         }
 
@@ -1474,10 +1835,11 @@ def create_app(
         _apply_draft(state, panels)
         # An explicit Apply or Send all is the user taking the screens back.
         state.resume_panels(panels)
+        native_panels = _active_native_panels(state, state.applied_theme, panels)
         if (
             state.config.settings.native_stats
             and state.config.settings.allow_lan
-            and _active_native_panels(state, state.applied_theme, panels)
+            and native_panels
         ):
             if _setup_native(state, state.applied_theme, panels):
                 if state.last_error is not None:
@@ -1485,6 +1847,20 @@ def create_app(
                         status_code=502,
                         content={"error": state.last_error},
                     )
+                native_replies = list(state.last_replies)
+                # Static-only panels in the same Apply still need one image
+                # push; they have no native items and would otherwise never
+                # reach the Gate.
+                native_set = set(native_panels)
+                remaining = [panel for panel in panels if panel not in native_set]
+                if remaining:
+                    images = _render_theme(state, state.applied_theme)
+                    try:
+                        raster_replies = _push(state, remaining, images)
+                    except DeviceError as exc:
+                        state.last_error = exc.as_dict()
+                        return _error_response(exc)
+                    state.last_replies = [*native_replies, *raster_replies]
                 return {
                     "results": state.last_replies,
                     "skipped": skipped,

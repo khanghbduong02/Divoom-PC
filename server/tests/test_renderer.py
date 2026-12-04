@@ -7,9 +7,15 @@ from pathlib import Path
 
 from PIL import Image
 
-from gate_studio.models import Background, Layer, Panel, Theme
+from gate_studio.models import MAX_NATIVE_ITEMS, Background, Layer, Panel, Theme
+from gate_studio.native import frames_digest
 from gate_studio.render import font, render_all, render_all_frames, render_panel
-from gate_studio.render.renderer import encode_jpeg, encode_png, render_test_panel
+from gate_studio.render.renderer import (
+    encode_jpeg,
+    encode_png,
+    render_panel_frames,
+    render_test_panel,
+)
 
 
 def test_panel_is_128_square_rgb() -> None:
@@ -75,6 +81,129 @@ def test_gauge_sweeps_with_the_value() -> None:
     # The unfilled track is always visible; the white sweep only grows.
     assert empty_pixels.get((64, 64, 64), 0) > 100
     assert full_pixels.get((255, 255, 255), 0) > empty_pixels.get((255, 255, 255), 0)
+
+
+def test_native_artwork_keeps_units_but_not_live_numbers() -> None:
+    """The hosted background carries the ring and a temperature's degree/unit,
+    but never the values that travel as live items."""
+    gauge = Layer.metric_layer(
+        "ram_percent",
+        widget="gauge",
+        x=0,
+        y=0,
+        w=128,
+        h=128,
+        color="#FFFFFF",
+        track_color="#404040",
+    )
+    panel = Panel(background=Background(color="#000000"), layers=[gauge])
+
+    def white(image: Image.Image) -> int:
+        return sum(
+            count
+            for count, color in image.getcolors(maxcolors=1 << 20) or []
+            if color == (255, 255, 255)
+        )
+
+    full = render_panel(panel, {"ram_percent": 50})
+    native = render_panel(panel, {"ram_percent": 50}, static_only=True)
+    assert white(native) > 100  # the ring is still baked
+    assert white(native) < white(full)  # the value is not
+
+    temperature = Panel(
+        background=Background(color="#000000"),
+        layers=[Layer.metric_layer("cpu_temp", x=10, y=20, w=60, h=40, scale=3)],
+    )
+    baked = render_panel(temperature, {"cpu_temp": 44}, static_only=True)
+    assert white(baked) > 0  # the ° and the unit are baked
+    assert white(baked) < white(render_panel(temperature, {"cpu_temp": 44}))
+
+    hidden = Panel(
+        background=Background(color="#000000"),
+        layers=[
+            Layer.metric_layer(
+                "cpu_temp", x=10, y=20, w=60, h=40, scale=3, visible=False
+            )
+        ],
+    )
+    assert set(render_panel(hidden, {"cpu_temp": 44}, static_only=True).getdata()) == {
+        (0, 0, 0)
+    }
+
+
+def test_temperature_beyond_the_native_item_limit_bakes_no_unit() -> None:
+    """The device drops text IDs above 39, so a temperature there must not
+    leave a floating °C in the artwork."""
+    layers = [
+        Layer.metric_layer("cpu_percent", x=0, y=0, w=1, h=1, visible=False)
+        for _ in range(MAX_NATIVE_ITEMS)
+    ]
+    layers.append(Layer.metric_layer("cpu_temp", x=10, y=20, w=26, h=15))
+    panel = Panel(background=Background(color="#000000"), layers=layers)
+    assert set(render_panel(panel, {"cpu_temp": 44}, static_only=True).getdata()) == {
+        (0, 0, 0)
+    }
+
+
+def test_large_decimal_temperature_is_capped_to_the_decimal_face() -> None:
+    """448 and 522 have no '.' glyph, so a decimal temperature cannot grow
+    past the 420 face; the baked unit must match the number's height."""
+    from gate_studio.render import widgets
+
+    layer = Layer.metric_layer(
+        "cpu_temp", x=0, y=0, w=128, h=128, scale=4, auto_scale=False, decimals=1
+    )
+    plan = widgets.number_temperature_layout(layer, 46.5)
+    assert plan.scale == 2
+    assert plan.unit == "°C"
+
+
+def test_static_artwork_is_independent_of_live_values() -> None:
+    """Temperature and percentage items must not change the hosted artwork;
+    the gauge ring is pixels and must."""
+    panel = Panel(
+        background=Background(color="#000000"),
+        layers=[
+            Layer.metric_layer("cpu_temp", x=10, y=10, w=40, h=16),
+            Layer.metric_layer("cpu_percent", x=60, y=10, w=40, h=16),
+            Layer.metric_layer(
+                "ram_percent", widget="gauge", x=20, y=40, w=48, h=48
+            ),
+            Layer.metric_layer("cpu_percent", widget="line", x=0, y=96, w=64, h=24),
+        ],
+    )
+    base = {"cpu_temp": 33.0, "cpu_percent": 17.0, "ram_percent": 30.0}
+
+    def digest(**values: float):
+        return frames_digest(
+            render_panel_frames(panel, {**base, **values}, static_only=True)
+        )
+
+    first = digest()
+    assert digest(cpu_temp=55.0) == first
+    assert digest(cpu_percent=90.0) == first
+    assert digest(ram_percent=60.0) != first
+    # The degree/unit is pixels, so changing C to F must redraw the artwork.
+    fahrenheit = frames_digest(
+        render_panel_frames(panel, base, static_only=True, temperature_unit="f")
+    )
+    assert fahrenheit != first
+
+
+def test_baked_temperature_unit_does_not_move_with_the_number() -> None:
+    """The unit is baked, so only the number shifts as its width changes."""
+    from gate_studio.render import widgets
+
+    layer = Layer.metric_layer(
+        "cpu_temp", x=31, y=29, w=26, h=15, align="center"
+    )
+    one = widgets.number_temperature_layout(layer, 9.0)
+    two = widgets.number_temperature_layout(layer, 47.0)
+    assert one.unit == two.unit == "°C"
+    assert one.unit_x == two.unit_x
+    assert one.number_x > two.number_x
+    # Two digits end one pixel before the baked unit, like the editor text.
+    assert two.number_x + 11 == two.unit_x - 1
 
 
 def test_clock_layer_uses_current_time() -> None:
@@ -195,6 +324,38 @@ def test_line_widget_skips_gaps_instead_of_drawing_zero() -> None:
     image = render_panel(panel, {}, now=now, history={"ram_percent": samples})
     reds = sum(count for count, color in image.getcolors(maxcolors=1 << 20) or [] if color == (255, 0, 0))
     assert 0 < reds < 80  # two dots, no line across the gap
+
+
+def test_temperature_number_matches_the_editor_text_render() -> None:
+    """A baked temperature must look exactly like the editor's own text: same
+    bitmap font, same scale, and the °C unit included."""
+    temperature = Panel(
+        background=Background(color="#000000"),
+        layers=[
+            Layer.metric_layer(
+                "cpu_temp", x=10, y=20, w=26, h=15, scale=3, auto_scale=False
+            )
+        ],
+    )
+    label = Panel(
+        background=Background(color="#000000"),
+        layers=[
+            Layer(
+                kind="text",
+                text="44°C",
+                source="static",
+                x=10,
+                y=20,
+                w=26,
+                h=15,
+                scale=3,
+                auto_scale=False,
+            )
+        ],
+    )
+    baked = render_panel(temperature, {"cpu_temp": 44})
+    typed = render_panel(label, {})
+    assert baked.tobytes() == typed.tobytes()
 
 
 def test_fahrenheit_changes_a_temperature_layer() -> None:

@@ -506,9 +506,10 @@ export default function Inspector({
               {layer.widget === "gauge" && (
                 <p className="hint">
                   The dial fills between Minimum and Maximum and shows the value in the
-                  middle. Thin layers are grown to a square when you pick a gauge. Gauges
-                  are drawn into the panel image, so they update when the panel is sent;
-                  turn off native stats in Settings for a dial that moves every refresh.
+                  middle. Thin layers are grown to a square when you pick a gauge. The value
+                  updates with every reading; the dial itself is baked into the panel image,
+                  so its fill redraws on the artwork interval in Settings (or when you press
+                  Apply).
                 </p>
               )}
               {layer.widget === "line" && (
@@ -673,10 +674,10 @@ export default function Inspector({
             )}
             {layer.kind === "metric" && (
               <>
-                <Field label="Minimum">
+                <Field label={temperature ? "Minimum (°C)" : "Minimum"}>
                   <NumberInput value={layer.min_value} onChange={(min_value) => onLayer({ min_value })} />
                 </Field>
-                <Field label="Maximum">
+                <Field label={temperature ? "Maximum (°C)" : "Maximum"}>
                   <NumberInput value={layer.max_value} onChange={(max_value) => onLayer({ max_value })} />
                 </Field>
               </>

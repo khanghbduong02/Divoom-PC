@@ -104,6 +104,24 @@ export default function Help({ open, onClose }: Props) {
               Fahrenheit from Settings.
             </p>
             <p className="hint">
+              With <strong>Native sensor updates</strong> on, temperatures, percentages, clocks and
+              dates refresh with every reading, and a gauge&apos;s value does too. Gauge rings, bar
+              fills and graph lines are drawn into the background and redraw on the interval set in
+              Settings (one minute by default, or only when you press Apply, in which case those
+              shapes stay still while temperatures, percentages, clocks and dates keep updating;
+              starting the app, a reconnect, a resumed panel or a settings change still redraws
+              once). The Gate shows its Loading screen while it fetches the new image, so a longer
+              interval means fewer flashes. Every native panel&apos;s picture is also re-installed
+              every ten minutes as a safety net; choose <strong>Only when I press Apply</strong> to
+              stop all automatic reloads. Temperatures keep a real °C or °F: the degree and unit
+              are drawn into the panel&apos;s picture, while the number updates like the other
+              readings. Changing the unit in Settings redraws the temperature panels once so their
+              new suffix can be fetched; the other panels stay as they are. The Gate draws live
+              numbers with its own font, so their digit shapes can differ slightly from the editor;
+              turn native updates off for pixel-identical frames, which reload the panel on each
+              update.
+            </p>
+            <p className="hint">
               A panel background can be a PNG, JPEG or animated GIF. GIFs loop on the Gate
               through the native background path, so they do not re-upload every frame;
               convert a short video to GIF first. The PC must stay on while the GIF plays.
@@ -144,6 +162,64 @@ export default function Help({ open, onClose }: Props) {
               </button>
               <span className="hint">Works on this PC right away.</span>
             </div>
+          </section>
+
+          <section className="step">
+            <h3>Keyboard shortcuts</h3>
+            <ul className="shortcut-list">
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Ctrl</kbd> + <kbd>Z</kbd> / <kbd>Ctrl</kbd> + <kbd>Y</kbd>
+                </span>
+                <span>Undo / redo (Ctrl+Shift+Z also redoes)</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd>
+                </span>
+                <span>Copy, cut and paste a layer; paste works on another panel too</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Ctrl</kbd> + <kbd>D</kbd>
+                </span>
+                <span>Duplicate the selected layer</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Arrow keys</kbd>
+                </span>
+                <span>Move the selected layer 1 pixel (hold Shift for 10)</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Ctrl</kbd> + <kbd>]</kbd> / <kbd>[</kbd>
+                </span>
+                <span>Bring forward / send backward; add Shift to go all the way</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Delete</kbd> / <kbd>Backspace</kbd>
+                </span>
+                <span>Delete the selected layer</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Esc</kbd>
+                </span>
+                <span>Deselect, or leave a text field</span>
+              </li>
+              <li>
+                <span className="shortcut-keys">
+                  <kbd>Ctrl</kbd> + <kbd>S</kbd>
+                </span>
+                <span>Save the theme</span>
+              </li>
+            </ul>
+            <p className="hint">
+              Shortcuts apply on the canvas, not while you are typing in a field. On a Mac use{" "}
+              <kbd>⌘</kbd> instead of <kbd>Ctrl</kbd>.
+            </p>
           </section>
 
           <section className="step">

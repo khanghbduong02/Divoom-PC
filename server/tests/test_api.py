@@ -12,11 +12,19 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from gate_studio.api import _push, _setup_native, create_app
+from gate_studio.api import (
+    _active_native_panels,
+    _missing_native_panels,
+    _push,
+    _setup_native,
+    _update_native,
+    create_app,
+)
 from gate_studio.config import ConfigStore
 from gate_studio.device.external import ExternalSnapshot
 from gate_studio.library import SavedLibrary
-from gate_studio.models import Layer, PausedPanel
+from gate_studio.models import Layer, Panel, PausedPanel
+from gate_studio.native import NativePanel
 from gate_studio.update import UpdateInfo
 
 
@@ -249,6 +257,51 @@ def test_send_applies_only_the_requested_panel(client: TestClient, monkeypatch) 
     assert state.applied_theme.panels[1].background.color == "#BBBBBB"
 
 
+def test_send_routes_a_temperature_only_panel_to_native_artwork(
+    client: TestClient, monkeypatch
+) -> None:
+    """A temperature-only panel uses native mode: its value is a live item and
+    its background is hosted once, not re-uploaded as JPEG frames."""
+    assert (
+        client.put(
+            "/api/config/settings", json={"native_stats": True, "allow_lan": True}
+        ).status_code
+        == 200
+    )
+    theme = client.get("/api/theme").json()["theme"]
+    theme["panels"][4]["layers"] = [
+        {
+            "id": "temp",
+            "kind": "metric",
+            "metric": "cpu_temp",
+            "widget": "number",
+            "x": 8,
+            "y": 8,
+            "w": 48,
+            "h": 16,
+        }
+    ]
+    assert client.put("/api/theme", json=theme).status_code == 200
+
+    native: list[list[int]] = []
+    pushed: list[list[int]] = []
+
+    def fake_native(state, theme_obj, panels):  # noqa: ANN001 - test double
+        native.append(list(panels))
+        return True
+
+    def fake_push(state, panels, images):  # noqa: ANN001 - test double
+        pushed.append(list(panels))
+        return []
+
+    monkeypatch.setattr("gate_studio.api._setup_native", fake_native)
+    monkeypatch.setattr("gate_studio.api._push", fake_push)
+
+    assert client.post("/api/send", json={"panels": [4]}).status_code == 200
+    assert native == [[4]]
+    assert pushed == []
+
+
 def test_send_all_applies_edited_panels(client: TestClient, monkeypatch) -> None:
     theme = client.get("/api/theme").json()["theme"]
     theme["panels"][2]["background"]["color"] = "#CCCCCC"
@@ -397,6 +450,94 @@ def test_send_uses_the_draft_sent_with_apply(client: TestClient, monkeypatch) ->
     assert state.applied_theme.panels[1].background.color == "#0A0B0C"
 
 
+def test_active_native_includes_a_gauge_only_panel(client: TestClient) -> None:
+    state = client.app.state.gate
+    theme = state.config.theme.model_copy(deep=True)
+    theme.panels[0].layers = [Layer.metric_layer("ram_percent", widget="gauge")]
+    assert 0 in _active_native_panels(state, theme, [0])
+
+
+def test_native_update_skips_a_panel_with_no_text(client: TestClient) -> None:
+    """A graph-only panel must not send an empty ItemList (the device rejects
+    it and the old code marked the whole Gate offline)."""
+    state = client.app.state.gate
+    state.applied_theme = state.applied_theme.model_copy(deep=True)
+    state.applied_theme.panels[0].layers = [
+        Layer.metric_layer("ram_percent", widget="line")
+    ]
+    state.native_layouts = {0: NativePanel(panel=0, background_name="native.gif")}
+    sent: list[object] = []
+
+    class Transport:
+        def send_item_list(self, *args, **kwargs):
+            sent.append((args, kwargs))
+
+    state.transport = lambda: Transport()
+    assert _update_native(state) is True
+    assert sent == []
+
+
+def test_apply_pushes_static_panels_alongside_native(
+    client: TestClient, monkeypatch
+) -> None:
+    """A static-only panel in a native theme must still reach the Gate."""
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.last_error = None
+    theme = client.get("/api/theme").json()["theme"]
+    theme["panels"][0]["layers"] = [
+        {"kind": "metric", "metric": "ram_percent", "widget": "gauge"}
+    ]
+    theme["panels"][1]["layers"] = [
+        {"kind": "metric", "metric": "cpu_temp", "widget": "number"}
+    ]
+    theme["panels"][2]["layers"] = [
+        {"kind": "text", "text": "STATIC", "source": "static"}
+    ]
+    pushed: list[int] = []
+
+    def fake_setup(state, theme, panels):
+        state.last_replies = [{"panel": 1, "ok": True, "native": True}]
+        return True
+
+    def fake_push(state, panels, images):
+        pushed.extend(panels)
+        return [{"panel": panel, "ok": True} for panel in panels]
+
+    monkeypatch.setattr("gate_studio.api._setup_native", fake_setup)
+    monkeypatch.setattr("gate_studio.api._push", fake_push)
+
+    response = client.post(
+        "/api/send", json={"panels": [0, 1, 2], "theme": theme}
+    )
+
+    assert response.status_code == 200
+    assert pushed == [2]
+    assert {item["panel"] for item in response.json()["results"]} == {1, 2}
+
+
+def test_resuming_a_paused_panel_keeps_others_and_is_reinstalled(
+    client: TestClient,
+) -> None:
+    """Resuming one screen must not freeze the other native panels; the push
+    loop re-installs a layout that was dropped while it was paused."""
+    state = client.app.state.gate
+    state.applied_theme = state.applied_theme.model_copy(deep=True)
+    state.applied_theme.panels[2].layers = [
+        Layer.metric_layer("cpu_temp", widget="number")
+    ]
+    state.pause_panels([2], source="external", reason="test")
+    # Both layouts are present; resume must drop only panel 2 so its background
+    # is re-installed, while panel 1 keeps updating without a reload.
+    state.native_layouts = {1: object(), 2: object()}  # type: ignore[dict-item]
+
+    state.resume_panels([2])
+
+    assert set(state.native_layouts) == {1}
+    assert _missing_native_panels(state) == [2]
+
+
 def test_stale_external_snapshot_cannot_undo_apply(client: TestClient) -> None:
     state = client.app.state.gate
     first = ExternalSnapshot(
@@ -495,6 +636,15 @@ def test_external_watch_settings_round_trip(client: TestClient) -> None:
     stored = client.get("/api/config").json()["settings"]
     assert stored["external_watch"] is False
     assert stored["external_check_interval"] == 12
+
+
+def test_artwork_refresh_can_be_turned_off(client: TestClient) -> None:
+    """Zero means a fixed image, so the Gate never shows its Loading screen."""
+    body = client.put("/api/config/settings", json={"artwork_refresh": 0}).json()
+    assert body["settings"]["artwork_refresh"] == 0
+    assert client.get("/api/config").json()["settings"]["artwork_refresh"] == 0
+    assert client.put("/api/config/settings", json={"artwork_refresh": 45}).status_code == 200
+    assert client.get("/api/config").json()["settings"]["artwork_refresh"] == 45
 
 
 def test_saved_theme_round_trip(client: TestClient, store: ConfigStore) -> None:
@@ -652,6 +802,43 @@ def test_media_rejects_other_types(client: TestClient) -> None:
 def test_settings_update(client: TestClient) -> None:
     body = client.put("/api/config/settings", json={"refresh_interval": 2.5}).json()
     assert body["settings"]["refresh_interval"] == 2.5
+
+
+def test_temperature_unit_change_reinstalls_only_temperature_panels(
+    client: TestClient,
+) -> None:
+    """The °C/°F suffix is baked, so a unit change must redraw the panels that
+    show a temperature and leave every other panel alone."""
+    state = client.app.state.gate
+    state.applied_theme.panels[0] = Panel(
+        layers=[Layer.metric_layer("cpu_temp", widget="number")]
+    )
+    state.applied_theme.panels[1] = Panel(
+        layers=[Layer.metric_layer("cpu_percent", widget="number")]
+    )
+    # A temperature bar carries no baked unit, and a hidden number carries
+    # nothing on the device; neither needs a new picture.
+    state.applied_theme.panels[2] = Panel(
+        layers=[Layer.metric_layer("cpu_temp", widget="bar", w=40, h=8)]
+    )
+    state.applied_theme.panels[3] = Panel(
+        layers=[
+            Layer.metric_layer("cpu_temp", widget="number", visible=False)
+        ]
+    )
+    state.native_layouts = {
+        0: NativePanel(panel=0, background_name="temp.gif"),
+        1: NativePanel(panel=1, background_name="load.gif"),
+        2: NativePanel(panel=2, background_name="bar.gif"),
+        3: NativePanel(panel=3, background_name="hidden.gif"),
+    }
+    state.native_setup_at = 123.0
+
+    body = client.put("/api/config/settings", json={"temperature_unit": "f"}).json()
+
+    assert body["settings"]["temperature_unit"] == "f"
+    assert set(state.native_layouts) == {1, 2, 3}
+    assert state.native_setup_at == 0.0
     assert body["restart_required"] is False
 
 
@@ -901,10 +1088,112 @@ def test_push_settings_round_trip(client: TestClient) -> None:
     assert stored["auto_push"] is False
 
 
-def test_autostart_endpoint_is_safe_without_registry(client: TestClient) -> None:
-    response = client.post("/api/system/autostart", json={"enabled": False})
-    assert response.status_code == 200
-    assert response.json()["supported"] in (True, False)
+def test_autostart_endpoint_round_trip(client: TestClient, monkeypatch) -> None:
+    """The endpoint persists the choice and applies it, without touching the
+    registry of the machine running the tests."""
+    monkeypatch.setattr("gate_studio.api.autostart_supported", lambda: True)
+    enabled = {"value": True}
+    monkeypatch.setattr(
+        "gate_studio.api.autostart_enabled", lambda: enabled["value"]
+    )
+    calls: list[bool] = []
+
+    def fake_set(value: bool) -> bool:
+        calls.append(value)
+        enabled["value"] = value
+        return value
+
+    monkeypatch.setattr("gate_studio.api.set_autostart", fake_set)
+
+    body = client.post("/api/system/autostart", json={"enabled": False}).json()
+    assert body == {"autostart": False, "supported": True}
+    assert client.get("/api/config").json()["settings"]["autostart"] is False
+
+    body = client.post("/api/system/autostart", json={"enabled": True}).json()
+    assert body["autostart"] is True
+    assert client.get("/api/config").json()["settings"]["autostart"] is True
+    assert calls == [False, True]
+
+
+def test_settings_autostart_saves_when_windows_already_matches(
+    client: TestClient, monkeypatch
+) -> None:
+    """The saved preference must change even when the current Windows state
+    already happens to match the request; otherwise the next launch undoes it."""
+    monkeypatch.setattr("gate_studio.api.autostart_supported", lambda: True)
+    enabled = {"value": False}
+    calls: list[bool] = []
+
+    def fake_set(value: bool) -> bool:
+        calls.append(value)
+        enabled["value"] = value
+        return value
+
+    monkeypatch.setattr(
+        "gate_studio.api.autostart_enabled", lambda: enabled["value"]
+    )
+    monkeypatch.setattr("gate_studio.api.set_autostart", fake_set)
+
+    # Stored setting is on, Windows is off; turning it off must persist too.
+    body = client.put("/api/config/settings", json={"autostart": False}).json()
+    assert calls == [False]
+    assert body["settings"]["autostart"] is False
+    assert body["autostart"] is False
+
+    # Stored setting is off, Windows is on; turning it on must persist too.
+    enabled["value"] = True
+    body = client.put("/api/config/settings", json={"autostart": True}).json()
+    assert calls == [False, True]
+    assert body["settings"]["autostart"] is True
+    assert body["autostart"] is True
+
+
+def test_settings_autostart_removes_a_stale_login_entry(
+    client: TestClient, monkeypatch
+) -> None:
+    """Turning the setting off must remove an entry Windows still has, even if
+    the stored setting already says off."""
+    monkeypatch.setattr("gate_studio.api.autostart_supported", lambda: True)
+    enabled = {"value": True}
+    calls: list[bool] = []
+
+    def fake_set(value: bool) -> bool:
+        calls.append(value)
+        enabled["value"] = value
+        return value
+
+    monkeypatch.setattr(
+        "gate_studio.api.autostart_enabled", lambda: enabled["value"]
+    )
+    monkeypatch.setattr("gate_studio.api.set_autostart", fake_set)
+
+    body = client.put("/api/config/settings", json={"autostart": False}).json()
+    assert calls == [False]
+    assert body["settings"]["autostart"] is False
+    assert body["autostart"] is False
+
+
+def test_settings_autostart_repairs_a_missing_login_entry(
+    client: TestClient, monkeypatch
+) -> None:
+    monkeypatch.setattr("gate_studio.api.autostart_supported", lambda: True)
+    enabled = {"value": False}
+    calls: list[bool] = []
+
+    def fake_set(value: bool) -> bool:
+        calls.append(value)
+        enabled["value"] = value
+        return value
+
+    monkeypatch.setattr(
+        "gate_studio.api.autostart_enabled", lambda: enabled["value"]
+    )
+    monkeypatch.setattr("gate_studio.api.set_autostart", fake_set)
+
+    body = client.put("/api/config/settings", json={"autostart": True}).json()
+    assert calls == [True]
+    assert body["settings"]["autostart"] is True
+    assert body["autostart"] is True
 
 
 def test_temperature_unit_round_trip(client: TestClient) -> None:
@@ -912,6 +1201,13 @@ def test_temperature_unit_round_trip(client: TestClient) -> None:
     assert body["settings"]["temperature_unit"] == "f"
     assert client.get("/api/config").json()["settings"]["temperature_unit"] == "f"
     assert client.get("/api/diagnostics").json()["temperature_unit"] == "f"
+
+    # Temperatures are live items now: a unit change must not throw away the
+    # installed layouts (which would reload every panel and flash the Gate).
+    state = client.app.state.gate
+    state.native_layouts = {0: NativePanel(panel=0, background_name="native.gif")}
+    client.put("/api/config/settings", json={"temperature_unit": "c"})
+    assert set(state.native_layouts) == {0}
 
 
 def test_diagnostics_reports_temp_source(client: TestClient) -> None:

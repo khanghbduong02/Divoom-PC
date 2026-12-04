@@ -12,7 +12,7 @@ import type {
   Theme,
   WireStatus,
 } from "./types";
-import { METRICS, PANEL_SIZE, formatMetricValue, metricMeta, totalSentBytes } from "./types";
+import { METRICS, PANEL_SIZE, formatMetricValue, layerLabel, metricMeta, totalSentBytes } from "./types";
 import Toolbar from "./components/Toolbar";
 import PanelRail from "./components/PanelRail";
 import Stage from "./components/Stage";
@@ -43,6 +43,18 @@ function newId(): string {
 
 function saveName(value: string): string {
   return value.trim().slice(0, 80);
+}
+
+function clampFree(value: number): number {
+  return Math.max(-PANEL_SIZE, Math.min(PANEL_SIZE * 2, Math.round(value)));
+}
+
+/** Pasted or duplicated layers stay on the 128 px canvas, nudged 4 px along. */
+function offsetInside(layer: Layer): { x: number; y: number } {
+  return {
+    x: Math.max(0, Math.min(PANEL_SIZE - layer.w, layer.x + 4)),
+    y: Math.max(0, Math.min(PANEL_SIZE - layer.h, layer.y + 4)),
+  };
 }
 
 function makeMetricLayer(metric: MetricKey, stacked: number): Layer {
@@ -99,6 +111,8 @@ function makeTextLayer(stacked: number): Layer {
 }
 
 const RECENT_COLORS_KEY = "gate-studio.recent-colors";
+const HISTORY_LIMIT = 120;
+const COALESCE_WINDOW = 900;
 
 function loadRecentColors(): string[] {
   try {
@@ -152,6 +166,16 @@ export default function App() {
   const socketRef = useRef<WebSocket | null>(null);
   const skipFirstSave = useRef(true);
   const editorRef = useRef<HTMLElement | null>(null);
+  const themeRef = useRef<Theme | null>(null);
+  const historyRef = useRef<{ past: Theme[]; future: Theme[]; key: string | null; at: number }>({
+    past: [],
+    future: [],
+    key: null,
+    at: 0,
+  });
+  const gestureRef = useRef<Theme | null>(null);
+  const clipboardRef = useRef<Layer | null>(null);
+  const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false });
 
   // the tray menu can deep-link to settings
   useEffect(() => {
@@ -299,32 +323,177 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [theme]);
 
+  // Event handlers read the latest theme from here instead of a stale render.
+  useEffect(() => {
+    themeRef.current = theme;
+  }, [theme]);
+
   const panel: Panel | null = theme ? theme.panels[selectedPanel] ?? theme.panels[0] : null;
   const selectedLayer = panel?.layers.find((layer) => layer.id === selectedLayerId) ?? null;
 
-  const updatePanel = useCallback((index: number, updater: (current: Panel) => Panel) => {
-    setTheme((current) => {
-      if (!current) return current;
-      return {
-        ...current,
-        panels: current.panels.map((existing, position) =>
-          position === index ? updater(existing) : existing,
-        ),
-      };
+  // Undo, delete or a theme switch can remove the layer that was selected.
+  useEffect(() => {
+    if (!selectedLayerId || !panel) return;
+    if (!panel.layers.some((layer) => layer.id === selectedLayerId)) {
+      setSelectedLayerId(null);
+    }
+  }, [panel, selectedLayerId]);
+
+  const syncHistory = useCallback(() => {
+    setHistoryState({
+      canUndo: historyRef.current.past.length > 0,
+      canRedo: historyRef.current.future.length > 0,
     });
   }, []);
 
+  const remember = useCallback(
+    (previous: Theme, coalesceKey: string | null) => {
+      const history = historyRef.current;
+      const now = Date.now();
+      // A held arrow key or typing in one field is one undo step.
+      const merged =
+        coalesceKey !== null &&
+        history.key === coalesceKey &&
+        now - history.at < COALESCE_WINDOW;
+      history.key = coalesceKey;
+      history.at = now;
+      if (merged) return;
+      history.past = [...history.past.slice(-(HISTORY_LIMIT - 1)), previous];
+      history.future = [];
+      syncHistory();
+    },
+    [syncHistory],
+  );
+
+  const applyTheme = useCallback(
+    (producer: (current: Theme) => Theme, coalesceKey: string | null = null) => {
+      const current = themeRef.current;
+      if (!current) return;
+      const next = producer(current);
+      if (next === current) return;
+      // A pointer drag records one snapshot when the drag ends.
+      if (!gestureRef.current) remember(current, coalesceKey);
+      themeRef.current = next;
+      setTheme(next);
+    },
+    [remember],
+  );
+
+  const undo = useCallback(() => {
+    const history = historyRef.current;
+    const current = themeRef.current;
+    const previous = history.past[history.past.length - 1];
+    if (!current || !previous) return;
+    history.past = history.past.slice(0, -1);
+    history.future = [current, ...history.future].slice(0, HISTORY_LIMIT);
+    history.key = null;
+    history.at = 0;
+    themeRef.current = previous;
+    setTheme(previous);
+    syncHistory();
+  }, [syncHistory]);
+
+  const redo = useCallback(() => {
+    const history = historyRef.current;
+    const current = themeRef.current;
+    const next = history.future[0];
+    if (!current || !next) return;
+    history.future = history.future.slice(1);
+    history.past = [...history.past.slice(-(HISTORY_LIMIT - 1)), current];
+    history.key = null;
+    history.at = 0;
+    themeRef.current = next;
+    setTheme(next);
+    syncHistory();
+  }, [syncHistory]);
+
+  const beginGesture = useCallback(() => {
+    // A lost pointerup must not swallow later edits: settle the old drag first.
+    const stale = gestureRef.current;
+    if (stale && stale !== themeRef.current) remember(stale, null);
+    gestureRef.current = themeRef.current;
+    historyRef.current.key = null;
+    historyRef.current.at = 0;
+  }, [remember]);
+
+  const endGesture = useCallback(() => {
+    const start = gestureRef.current;
+    gestureRef.current = null;
+    if (!start || start === themeRef.current) return;
+    remember(start, null);
+  }, [remember]);
+
+  // Releasing the mouse outside the window never reaches the canvas handlers.
+  useEffect(() => {
+    const settle = () => endGesture();
+    window.addEventListener("pointerup", settle);
+    window.addEventListener("pointercancel", settle);
+    window.addEventListener("blur", settle);
+    return () => {
+      window.removeEventListener("pointerup", settle);
+      window.removeEventListener("pointercancel", settle);
+      window.removeEventListener("blur", settle);
+    };
+  }, [endGesture]);
+
+  const updatePanel = useCallback(
+    (index: number, updater: (current: Panel) => Panel, coalesceKey: string | null = null) => {
+      applyTheme((current) => {
+        const existing = current.panels[index];
+        if (!existing) return current;
+        const updated = updater(existing);
+        if (updated === existing) return current;
+        return {
+          ...current,
+          panels: current.panels.map((panel, position) =>
+            position === index ? updated : panel,
+          ),
+        };
+      }, coalesceKey);
+    },
+    [applyTheme],
+  );
+
   const updateLayer = useCallback(
-    (layerId: string, patch: Partial<Layer>) => {
-      updatePanel(selectedPanel, (current) => ({
-        ...current,
-        layers: current.layers.map((layer) =>
-          layer.id === layerId ? { ...layer, ...patch } : layer,
-        ),
-      }));
+    (layerId: string, patch: Partial<Layer>, coalesceKey?: string | null) => {
+      const key =
+        coalesceKey === undefined
+          ? `layer:${layerId}:${Object.keys(patch).sort().join(",")}`
+          : coalesceKey;
+      updatePanel(
+        selectedPanel,
+        (current) => ({
+          ...current,
+          layers: current.layers.map((layer) =>
+            layer.id === layerId ? { ...layer, ...patch } : layer,
+          ),
+        }),
+        key,
+      );
     },
     [selectedPanel, updatePanel],
   );
+
+  // Clicking the canvas must take focus away from an inspector field, or the
+  // typing guard would swallow the arrow-key and delete shortcuts.
+  const selectLayer = useCallback((layerId: string | null) => {
+    setSelectedLayerId(layerId);
+    const active = document.activeElement as HTMLElement | null;
+    const tag = active?.tagName.toLowerCase();
+    if (
+      active &&
+      (active.isContentEditable || tag === "input" || tag === "textarea" || tag === "select")
+    ) {
+      active.blur();
+    }
+  }, []);
+
+  const currentLayer = useCallback((): Layer | null => {
+    const current = themeRef.current;
+    if (!current) return null;
+    const currentPanel = current.panels[selectedPanel] ?? current.panels[0];
+    return currentPanel?.layers.find((layer) => layer.id === selectedLayerId) ?? null;
+  }, [selectedPanel, selectedLayerId]);
 
   const addLayer = (layer: Layer) => {
     updatePanel(selectedPanel, (current) => ({ ...current, layers: [...current.layers, layer] }));
@@ -355,10 +524,85 @@ export default function App() {
     });
   };
 
+  const reorderSelected = useCallback(
+    (mode: "forward" | "backward" | "front" | "back") => {
+      const layer = currentLayer();
+      if (!layer) return;
+      updatePanel(selectedPanel, (current) => {
+        const index = current.layers.findIndex((entry) => entry.id === layer.id);
+        if (index < 0) return current;
+        const target =
+          mode === "front"
+            ? current.layers.length - 1
+            : mode === "back"
+              ? 0
+              : index + (mode === "forward" ? 1 : -1);
+        if (target === index || target < 0 || target >= current.layers.length) return current;
+        const layers = [...current.layers];
+        const [moved] = layers.splice(index, 1);
+        layers.splice(target, 0, moved);
+        return { ...current, layers };
+      });
+    },
+    [currentLayer, selectedPanel, updatePanel],
+  );
+
+  const copySelected = useCallback(
+    (cut: boolean) => {
+      const layer = currentLayer();
+      if (!layer) return;
+      clipboardRef.current = { ...layer };
+      if (cut) {
+        updatePanel(selectedPanel, (current) => ({
+          ...current,
+          layers: current.layers.filter((entry) => entry.id !== layer.id),
+        }));
+        setSelectedLayerId(null);
+      }
+      setNotice({
+        tone: "info",
+        text: `${cut ? "Cut" : "Copied"} “${layerLabel(layer)}”. Press Ctrl+V to paste it${
+          cut ? "" : " — even on another panel"
+        }.`,
+      });
+    },
+    [currentLayer, selectedPanel, updatePanel],
+  );
+
+  const pasteClipboard = useCallback(() => {
+    const clip = clipboardRef.current;
+    if (!clip) return;
+    const layer: Layer = { ...clip, id: newId(), ...offsetInside(clip) };
+    updatePanel(selectedPanel, (current) => ({ ...current, layers: [...current.layers, layer] }));
+    setSelectedLayerId(layer.id);
+    setNotice({ tone: "info", text: `Pasted “${layerLabel(layer)}”.` });
+  }, [selectedPanel, updatePanel]);
+
+  const duplicateSelected = useCallback(() => {
+    const source = currentLayer();
+    if (!source) return;
+    const layer: Layer = { ...source, id: newId(), ...offsetInside(source) };
+    updatePanel(selectedPanel, (current) => ({ ...current, layers: [...current.layers, layer] }));
+    setSelectedLayerId(layer.id);
+    setNotice({ tone: "info", text: `Duplicated “${layerLabel(source)}”.` });
+  }, [currentLayer, selectedPanel, updatePanel]);
+
+  const nudgeSelected = useCallback(
+    (dx: number, dy: number) => {
+      const layer = currentLayer();
+      if (!layer) return;
+      const x = clampFree(layer.x + dx);
+      const y = clampFree(layer.y + dy);
+      if (x === layer.x && y === layer.y) return;
+      updateLayer(layer.id, { x, y }, `nudge:${layer.id}`);
+    },
+    [currentLayer, updateLayer],
+  );
+
   const loadSavedTheme = async (savedId: string) => {
     try {
       const reply = await api.applySavedTheme(savedId);
-      setTheme(reply.theme);
+      applyTheme(() => reply.theme);
       setSelectedLayerId(null);
       setNotice({
         tone: "info",
@@ -372,7 +616,7 @@ export default function App() {
   const loadSavedPanel = async (savedId: string) => {
     try {
       const reply = await api.applySavedPanel(savedId, selectedPanel);
-      setTheme(reply.theme);
+      applyTheme(() => reply.theme);
       setSelectedLayerId(null);
       setNotice({
         tone: "info",
@@ -462,7 +706,7 @@ export default function App() {
     if (!presetId) return;
     try {
       const reply = await api.applyPreset(presetId, panelIndex);
-      setTheme(reply.theme);
+      applyTheme(() => reply.theme);
       setSelectedLayerId(null);
       setNotice({
         tone: "info",
@@ -478,8 +722,7 @@ export default function App() {
 
   const movePanel = (from: number, to: number) => {
     if (from === to) return;
-    setTheme((current) => {
-      if (!current) return current;
+    applyTheme((current) => {
       const panels = [...current.panels];
       const [moved] = panels.splice(from, 1);
       panels.splice(to, 0, moved);
@@ -596,6 +839,119 @@ export default function App() {
     }
   };
 
+  const modalOpen =
+    wizardOpen || diagnosticsOpen || settingsOpen || helpOpen || saveTarget !== null;
+
+  // Photoshop-style shortcuts. They stay out of the way while a text field has
+  // focus, so typing numbers and hex colours still works normally.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName.toLowerCase();
+      const typing =
+        !!target &&
+        (target.isContentEditable || tag === "input" || tag === "textarea" || tag === "select");
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key;
+
+      if (mod && !event.altKey && key.toLowerCase() === "s") {
+        // Ctrl+S would otherwise open the browser's save-page dialog.
+        event.preventDefault();
+        if (!modalOpen) beginSaveTheme();
+        return;
+      }
+
+      if (typing) {
+        if (key === "Escape") target?.blur();
+        return;
+      }
+      if (modalOpen || event.altKey) return;
+
+      if (mod) {
+        const lower = key.toLowerCase();
+        if (lower === "z") {
+          event.preventDefault();
+          if (event.shiftKey) redo();
+          else undo();
+          return;
+        }
+        if (lower === "y") {
+          event.preventDefault();
+          redo();
+          return;
+        }
+        if (lower === "c" && selectedLayerId) {
+          event.preventDefault();
+          copySelected(false);
+          return;
+        }
+        if (lower === "x" && selectedLayerId) {
+          event.preventDefault();
+          copySelected(true);
+          return;
+        }
+        if (lower === "v" && clipboardRef.current) {
+          event.preventDefault();
+          pasteClipboard();
+          return;
+        }
+        if (lower === "d") {
+          // Ctrl+D is the browser bookmark shortcut; keep it inside the editor.
+          event.preventDefault();
+          duplicateSelected();
+          return;
+        }
+        if (lower === "a") {
+          // There is no multi-selection yet, but selecting the whole page would
+          // break the editor illusion.
+          event.preventDefault();
+          return;
+        }
+        if (event.code === "BracketRight" || event.code === "BracketLeft") {
+          event.preventDefault();
+          if (!selectedLayerId) return;
+          const forward = event.code === "BracketRight";
+          reorderSelected(
+            event.shiftKey ? (forward ? "front" : "back") : forward ? "forward" : "backward",
+          );
+          return;
+        }
+      }
+
+      if ((key === "Delete" || key === "Backspace") && selectedLayerId) {
+        event.preventDefault();
+        deleteLayer(selectedLayerId);
+        return;
+      }
+      if (key === "Escape") {
+        setSelectedLayerId(null);
+        return;
+      }
+      if (key.startsWith("Arrow") && selectedLayerId) {
+        event.preventDefault();
+        const step = event.shiftKey ? 10 : 1;
+        if (key === "ArrowLeft") nudgeSelected(-step, 0);
+        else if (key === "ArrowRight") nudgeSelected(step, 0);
+        else if (key === "ArrowUp") nudgeSelected(0, -step);
+        else if (key === "ArrowDown") nudgeSelected(0, step);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    beginSaveTheme,
+    copySelected,
+    deleteLayer,
+    duplicateSelected,
+    modalOpen,
+    nudgeSelected,
+    pasteClipboard,
+    redo,
+    reorderSelected,
+    selectedLayerId,
+    undo,
+  ]);
+
   if (bootError) {
     return (
       <div className="boot">
@@ -624,6 +980,10 @@ export default function App() {
         wire={wire}
         sending={sending}
         saveState={saveState}
+        canUndo={historyState.canUndo}
+        canRedo={historyState.canRedo}
+        onUndo={undo}
+        onRedo={redo}
         onPreset={(id) => void applyPreset(id)}
         onSavedTheme={(id) => void loadSavedTheme(id)}
         onSaveTheme={beginSaveTheme}
@@ -650,7 +1010,7 @@ export default function App() {
           <LayerList
             layers={panel.layers}
             selectedId={selectedLayerId}
-            onSelect={setSelectedLayerId}
+            onSelect={selectLayer}
             onToggle={(layer) => updateLayer(layer.id, { visible: !layer.visible })}
             onDelete={deleteLayer}
             onMove={moveLayer}
@@ -665,7 +1025,9 @@ export default function App() {
             preview={previews[selectedPanel]}
             selectedLayerId={selectedLayerId}
             scale={stageScale}
-            onSelect={setSelectedLayerId}
+            onSelect={selectLayer}
+            onGestureStart={beginGesture}
+            onGestureEnd={endGesture}
             onLayerChange={(layer) =>
               updateLayer(layer.id, { x: layer.x, y: layer.y, w: layer.w, h: layer.h })
             }
@@ -748,12 +1110,22 @@ export default function App() {
             onPausePanel={() => void setPanelPaused(selectedPanel, true)}
             onResumePanel={() => void setPanelPaused(selectedPanel, false)}
             onLayer={(patch) => selectedLayer && updateLayer(selectedLayer.id, patch)}
-            onPanel={(patch) => updatePanel(selectedPanel, (current) => ({ ...current, ...patch }))}
+            onPanel={(patch) =>
+              updatePanel(
+                selectedPanel,
+                (current) => ({ ...current, ...patch }),
+                `panel:${selectedPanel}:${Object.keys(patch).join(",")}`,
+              )
+            }
             onBackground={(patch) =>
-              updatePanel(selectedPanel, (current) => ({
-                ...current,
-                background: { ...current.background, ...patch },
-              }))
+              updatePanel(
+                selectedPanel,
+                (current) => ({
+                  ...current,
+                  background: { ...current.background, ...patch },
+                }),
+                `background:${selectedPanel}:${Object.keys(patch).join(",")}`,
+              )
             }
             onUpload={(file) => void upload(file)}
             onApplyPanelPreset={(presetId) => void applyPreset(presetId, selectedPanel)}

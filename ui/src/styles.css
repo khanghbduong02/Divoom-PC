@@ -1571,3 +1571,57 @@ code {
       "action action";
   }
 }
+
+/* ---------- history + shortcuts ---------- */
+.history-controls {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.icon-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.shortcut-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcut-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.shortcut-keys {
+  flex: none;
+  width: 220px;
+  color: var(--ink);
+}
+
+kbd {
+  font-family: inherit;
+  font-size: 11px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .shortcut-keys {
+    width: 150px;
+  }
+}

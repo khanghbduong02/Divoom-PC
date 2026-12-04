@@ -249,11 +249,32 @@ fresh machine shows a SmartScreen prompt.
   **°C or °F** (all panels); **Troubleshooting** shows the last device reply verbatim.
 
 Edits autosave to `config.json` as a draft; the display keeps the last applied design.
-The update loop re-renders that applied design every 2 s (configurable) so sensor values
-stay live, sends only panels whose pixels changed, retries after the display reboots,
-and clears its cache once a minute so a display that was power-cycled still gets a fresh
-frame. Draft changes reach the display only through **Apply** (one panel) or
-**Send all**.
+The update loop updates that applied design on the configured interval (default 2 s) so
+sensor values stay live, pushes each native panel's text items, re-installs a panel's
+artwork when its bars, gauge rings or graph lines move, and retries after the display
+reboots. While artwork refreshes are on, every native panel's artwork is also re-installed
+every ten minutes as a safety net, so a display that rebooted without ever reporting an
+error cannot stay blank or lose its background. Draft changes reach the display only
+through **Apply** (one panel) or **Send all**.
+
+With **Native sensor updates** on, temperatures, percentages, clocks and dates are sent as
+device text items every push; a gauge's value is an item too, drawn on top of its baked ring.
+Bar fills, gauge rings and line graphs are part of the hosted background, so they redraw on
+the interval set in Settings (one minute by default; **Only when I press Apply** stops
+scheduled redraws, so those shapes hold their last form while temperatures, percentages,
+clocks and dates stay live, though starting the app, a reconnect, a resumed panel or a
+settings change still redraws once), and always on **Apply** / **Send all**.
+Identical artwork is skipped, so only a panel whose artwork changed reloads: the Gate shows
+its Loading screen while it fetches that new image, which is why the interval is adjustable.
+A single dropped device request no longer rebuilds the panels either; only several failures
+in a row do.
+Temperatures keep a real **°C** or **°F**: the degree and unit are drawn into the panel's
+picture, using the editor's own font, while the number is a live item that updates with
+every reading. Changing the unit in Settings redraws the temperature panels once so their
+new suffix can be fetched; other panels are not reloaded. The Gate draws live numbers with
+its own font, so their digit shapes can differ slightly from the editor.
+Turn native updates off for pixel-identical full frames, at the cost of a brief panel
+reload on each update.
 
 When the app or the Gate restarts, **Settings → Restore my panels after the Gate
 restarts** clears screens the Divoom app changed while the PC was off and re-installs
@@ -333,24 +354,30 @@ Browser UI (React)  ──HTTP/WS──▶  Agent (FastAPI)  ──HTTP──▶
                               update loop (2 s)
 ```
 
-- **Rendering is server-side**: the whole 128×128 panel is drawn with Pillow, encoded as
-  JPEG and pushed with `Draw/SendHttpGif`. The device's text commands are never used for
-  layout, so what you design is exactly what it shows.
+- **Rendering is server-side**: every pixel is drawn with Pillow. With **Native sensor
+  updates** on (the default) each panel's static artwork is hosted as a GIF the Gate
+  fetches over your LAN once per picture change, and the live temperatures, percentages,
+  gauge values, clocks and dates travel as text items; the picture
+  is only re-sent when its baked pixels change. With native updates off, whole panels are
+  encoded as JPEG frames and pushed with `Draw/SendHttpGif`. Either way, what you design
+  is exactly what it shows.
 - **Two hardware revisions**: `POST http://<ip>/post` (HW 400) or
   `POST http://<ip>:9000/divoom_api` (HW 402). The wizard probes both.
 - **LocalToken** is injected into every request body when set.
-- **PicIDs** restart after `Draw/ResetHttpGifId`, which is sent at startup and again
-  after 80 successful frame uploads. The device starts showing "Loading" again after
-  roughly 100 uploads in one sequence; 80 stays safely below that without returning to
-  the old 32-frame reset, which made the loading screen flash far too often.
-- **Unchanged frames are skipped indefinitely.** Earlier builds flushed every panel every
-  minute, which made all five redraw at once; only a changed image, an explicit Apply, a
-  device error or a config change now triggers a frame.
+- **PicIDs** (frame mode only) restart after `Draw/ResetHttpGifId`, sent at startup and
+  again after 80 successful frame uploads. The device starts showing "Loading" again
+  after roughly 100 uploads in one sequence; 80 stays safely below that without the old
+  32-frame reset, which made the loading screen flash far too often.
+- **Unchanged artwork is skipped.** A panel is re-sent only when its baked pixels changed
+  (or on Apply, a device error, a config change or the ten-minute safety re-install), and
+  its text items update every push without reloading the picture. The artwork interval in
+  Settings decides how often gauge rings, bar fills and graph lines are re-rendered.
 - **Panel addressing**: frames carry a length-5 `LcdArray` mask; single-panel commands
   use `LcdIndex`.
-- **Always-on loop**: a background thread re-renders with fresh sensor values, compares
-  the encoded bytes per panel and only sends what changed. A device error never kills it;
-  it backs off and retries.
+- **Always-on loop**: a background thread reads fresh sensor values, pushes each native
+  panel's text items, and re-installs a panel's artwork only when its baked pixels changed
+  (or its ten-minute safety timer expired). A device error never kills it; it backs off
+  and retries.
 - **Single instance**: launching the exe again detects the running agent and just opens
   the editor instead of starting a second copy.
 - **Autostart** is a per-user `Run` entry, so no admin rights are involved.

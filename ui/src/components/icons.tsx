@@ -74,6 +74,28 @@ export function TrashIcon({ size }: IconProps) {
   );
 }
 
+export function UndoIcon({ size }: IconProps) {
+  return (
+    <Frame size={size}>
+      <g {...STROKE}>
+        <path d="M6 3.25 3 6.25l3 3" />
+        <path d="M3.25 6.25h5.9a3.6 3.6 0 0 1 0 7.2H7" />
+      </g>
+    </Frame>
+  );
+}
+
+export function RedoIcon({ size }: IconProps) {
+  return (
+    <Frame size={size}>
+      <g {...STROKE}>
+        <path d="M10 3.25 13 6.25l-3 3" />
+        <path d="M12.75 6.25H6.85a3.6 3.6 0 0 0 0 7.2H9" />
+      </g>
+    </Frame>
+  );
+}
+
 export function GripIcon({ size }: IconProps) {
   return (
     <Frame size={size}>

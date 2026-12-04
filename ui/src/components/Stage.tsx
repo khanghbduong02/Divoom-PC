@@ -22,6 +22,8 @@ interface Props {
   scale?: number;
   onSelect: (layerId: string | null) => void;
   onLayerChange: (layer: Layer) => void;
+  onGestureStart?: () => void;
+  onGestureEnd?: () => void;
 }
 
 function clampPosition(value: number): number {
@@ -39,6 +41,8 @@ export default function Stage({
   scale = DEFAULT_SCALE,
   onSelect,
   onLayerChange,
+  onGestureStart,
+  onGestureEnd,
 }: Props) {
   const selected = panel.layers.find((layer) => layer.id === selectedLayerId) ?? null;
 
@@ -46,6 +50,7 @@ export default function Stage({
     event.preventDefault();
     event.stopPropagation();
     onSelect(layer.id);
+    onGestureStart?.();
     const origin = { x: event.clientX, y: event.clientY, layerX: layer.x, layerY: layer.y };
 
     const move = (moveEvent: PointerEvent) => {
@@ -60,9 +65,12 @@ export default function Stage({
     const stop = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      onGestureEnd?.();
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
   };
 
   const startResize = (
@@ -73,6 +81,7 @@ export default function Stage({
     event.preventDefault();
     event.stopPropagation();
     onSelect(layer.id);
+    onGestureStart?.();
     const origin = {
       x: event.clientX,
       y: event.clientY,
@@ -107,9 +116,12 @@ export default function Stage({
     const stop = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
+      onGestureEnd?.();
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
   };
 
   return (
@@ -166,7 +178,7 @@ export default function Stage({
                   ? " · fixed text size"
                   : ""
               }`
-            : "Drag to move · drag a corner to resize"}
+            : "Drag to move · corners resize · arrows nudge · Ctrl+Z undo"}
         </span>
       </div>
     </div>

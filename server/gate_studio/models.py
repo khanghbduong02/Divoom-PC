@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field, field_validator
 PANEL_COUNT = 5
 PANEL_SIZE = 128
 THEME_SCHEMA_VERSION = 1
+#: SendHttpItemList accepts text IDs 1..39 on this firmware.
+MAX_NATIVE_ITEMS = 39
 
 #: Metrics the agent can supply. Anything missing renders as ``--``.
 METRICS: tuple[str, ...] = (
@@ -30,6 +32,14 @@ METRICS: tuple[str, ...] = (
     "net_down",
     "fan_percent",
 )
+
+#: Readings that are temperatures: the app stores Celsius and shows °C or °F.
+TEMPERATURE_METRICS: frozenset[str] = frozenset({"cpu_temp", "gpu_temp"})
+
+
+def is_temperature(metric: str) -> bool:
+    return metric in TEMPERATURE_METRICS
+
 
 #: Default unit + range per metric, used by the editor when a layer is created.
 METRIC_DEFAULTS: dict[str, dict[str, object]] = {
@@ -138,6 +148,19 @@ class Layer(BaseModel):
         return cls(**payload)  # type: ignore[arg-type]
 
 
+def is_native_layer(layer: Layer) -> bool:
+    """Whether the Gate can draw this layer as a live text item.
+
+    These are the layers left out of the hosted background so an old value is
+    not baked underneath the new native text.  Temperatures are text items too:
+    their number is live, while their degree and unit are baked because no Gate
+    font has a ° glyph.
+    """
+    if layer.kind == "metric":
+        return layer.widget == "number"
+    return layer.kind == "text" and layer.source in ("clock", "date")
+
+
 class Background(BaseModel):
     kind: Literal["color", "image"] = "color"
     color: str = "#000000"
@@ -226,6 +249,10 @@ class AppSettings(BaseModel):
     autostart: bool = True
     #: how temperature readings are shown on the panels
     temperature_unit: Literal["c", "f"] = "c"
+    #: seconds between artwork redraws of gauge rings, bars and graphs; a
+    #: redraw makes the Gate show its own Loading screen while it fetches the
+    #: new image, so 0 keeps the image fixed and only Apply redraws it
+    artwork_refresh: int = 60
 
     @field_validator("refresh_interval")
     @classmethod
@@ -241,6 +268,11 @@ class AppSettings(BaseModel):
     @classmethod
     def _validate_external_interval(cls, value: float) -> float:
         return max(2.0, min(60.0, value))
+
+    @field_validator("artwork_refresh")
+    @classmethod
+    def _validate_artwork_refresh(cls, value: int) -> int:
+        return max(0, min(3600, value))
 
 
 CONFIG_VERSION = 3

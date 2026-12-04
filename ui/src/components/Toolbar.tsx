@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { DeviceSummary, PresetMeta, SavedItem, WireStatus } from "../types";
-import { DisplayIcon, GearIcon, HelpIcon, LogoIcon, SendIcon } from "./icons";
+import { DisplayIcon, GearIcon, HelpIcon, LogoIcon, RedoIcon, SendIcon, UndoIcon } from "./icons";
 
 interface Props {
   presets: PresetMeta[];
@@ -9,6 +9,10 @@ interface Props {
   wire: WireStatus;
   sending: boolean;
   saveState: "idle" | "saving" | "saved" | "error";
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onPreset: (id: string) => void;
   onSavedTheme: (id: string) => void;
   onSaveTheme: () => void;
@@ -33,6 +37,10 @@ export default function Toolbar({
   wire,
   sending,
   saveState,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onPreset,
   onSavedTheme,
   onSaveTheme,
@@ -95,6 +103,29 @@ export default function Toolbar({
           title="Save all five panels as a reusable theme"
         >
           Save theme
+        </button>
+      </div>
+
+      <div className="history-controls" role="group" aria-label="History">
+        <button
+          type="button"
+          className="icon-button"
+          onClick={onUndo}
+          disabled={!canUndo}
+          title="Undo (Ctrl+Z)"
+          aria-label="Undo"
+        >
+          <UndoIcon />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          onClick={onRedo}
+          disabled={!canRedo}
+          title="Redo (Ctrl+Y or Ctrl+Shift+Z)"
+          aria-label="Redo"
+        >
+          <RedoIcon />
         </button>
       </div>
 

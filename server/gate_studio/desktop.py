@@ -12,6 +12,13 @@ from typing import Callable
 
 APP_NAME = "GateThemeStudio"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APPROVAL_KEY = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+)
+#: A disabled StartupApproved value starts with 3; Windows writes the time it
+#: was disabled after that byte.  Rewriting it as 2 (enabled) makes the Run
+#: entry launch again without a trip to Task Manager.
+APPROVAL_ENABLED = b"\x02" + b"\x00" * 11
 
 
 def autostart_supported() -> bool:
@@ -26,6 +33,24 @@ def autostart_command() -> str:
     return f'"{sys.executable}" "{entry}" --silent'
 
 
+def _startup_approved() -> bool:
+    """Whether Windows will actually run the Run entry.
+
+    Task Manager can disable an entry without deleting it; the flag lives in
+    StartupApproved.  A missing flag means Windows treats the entry as enabled.
+    """
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - Windows only
+        return True
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, APPROVAL_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, APP_NAME)
+    except OSError:
+        return True
+    return not (value and value[0] & 1)
+
+
 def autostart_enabled() -> bool:
     if not autostart_supported():
         return False
@@ -36,9 +61,34 @@ def autostart_enabled() -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
             value, _ = winreg.QueryValueEx(key, APP_NAME)
-            return bool(value)
     except OSError:
         return False
+    return bool(value) and _startup_approved()
+
+
+def _enable_startup_approval() -> None:
+    """Re-enable a Run entry that Task Manager switched off, if one exists."""
+    try:
+        import winreg
+    except ImportError:  # pragma: no cover - Windows only
+        return
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            APPROVAL_KEY,
+            0,
+            winreg.KEY_READ | winreg.KEY_SET_VALUE,
+        ) as key:
+            try:
+                value, _ = winreg.QueryValueEx(key, APP_NAME)
+            except FileNotFoundError:
+                return
+            if value and value[0] & 1:
+                winreg.SetValueEx(
+                    key, APP_NAME, 0, winreg.REG_BINARY, APPROVAL_ENABLED
+                )
+    except OSError:
+        return
 
 
 def set_autostart(enabled: bool) -> bool:
@@ -50,9 +100,16 @@ def set_autostart(enabled: bool) -> bool:
     except ImportError:  # pragma: no cover - Windows only
         return False
     try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
-        ) as key:
+        if enabled:
+            # A fresh Windows profile may not have the Run key yet.
+            key_context = winreg.CreateKeyEx(
+                winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+            )
+        else:
+            key_context = winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+            )
+        with key_context as key:
             if enabled:
                 winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, autostart_command())
             else:
@@ -62,6 +119,8 @@ def set_autostart(enabled: bool) -> bool:
                     pass
     except OSError:
         return autostart_enabled()
+    if enabled:
+        _enable_startup_approval()
     return autostart_enabled()
 
 

@@ -206,11 +206,46 @@ export default function Settings({ open, onClose }: Props) {
                 <span>
                   Native sensor updates
                   <em>
-                    Sends readings as text on the Gate instead of re-uploading each panel.
-                    Needs LAN access so the Gate can fetch the static background.
+                    Sends temperatures, percentages, clocks, dates and gauge values as text on the
+                    Gate instead of re-uploading each panel. Gauge rings, bar fills and graph lines
+                    are drawn into the panel image and redraw on the interval below. Needs LAN
+                    access so the Gate can fetch the static background.
                   </em>
                 </span>
               </label>
+              {settings.native_stats && (
+                <>
+                  <div className="inline-row">
+                    <label htmlFor="artwork-refresh">Panel artwork</label>
+                    <select
+                      id="artwork-refresh"
+                      value={settings.artwork_refresh}
+                      disabled={busy || !settings.auto_push}
+                      onChange={(event) =>
+                        void save({ artwork_refresh: Number(event.target.value) })
+                      }
+                    >
+                      {![0, 30, 60, 300].includes(settings.artwork_refresh) && (
+                        <option value={settings.artwork_refresh}>
+                          {settings.artwork_refresh} seconds
+                        </option>
+                      )}
+                      <option value={30}>Every 30 seconds</option>
+                      <option value={60}>Every minute</option>
+                      <option value={300}>Every 5 minutes</option>
+                      <option value={0}>Only when I press Apply (still picture)</option>
+                    </select>
+                  </div>
+                  <p className="hint">
+                    The Gate shows its Loading screen while it fetches a redrawn image, so a longer
+                    interval means fewer flashes. &ldquo;Only when I press Apply&rdquo; stops all
+                    scheduled redraws: gauge rings, bar fills and graph lines then hold their last
+                    shape until you press Apply (starting the app, a reconnect, a resumed panel or
+                    a settings change still redraws once), while temperatures, percentages, clocks
+                    and dates keep updating.
+                  </p>
+                </>
+              )}
               {settings.native_stats && !settings.allow_lan && (
                 <div className="settings-callout">
                   <p className="hint">
@@ -343,7 +378,7 @@ export default function Settings({ open, onClose }: Props) {
                   <em>
                     {system?.autostart_supported === false
                       ? "Available in the Windows build only."
-                      : "It starts hidden in the system tray and keeps the display live."}
+                      : "New installs start with this on. It starts hidden in the system tray and keeps the display live."}
                   </em>
                 </span>
               </label>

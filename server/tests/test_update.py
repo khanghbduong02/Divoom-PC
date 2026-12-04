@@ -54,6 +54,54 @@ def test_target_from_update_script_rejects_missing_target(tmp_path: Path) -> Non
     assert update._target_from_update_script(script) is None
 
 
+def test_version_from_update_script(tmp_path: Path) -> None:
+    script = tmp_path / "apply-update.ps1"
+    script.write_text("$version = '0.2.38'\n", encoding="utf-8-sig")
+    assert update._version_from_update_script(script) == "0.2.38"
+    script.write_text("$target = 'C:\\App.exe'\n", encoding="utf-8-sig")
+    assert update._version_from_update_script(script) is None
+
+
+def test_read_update_log_returns_the_tail(tmp_path: Path) -> None:
+    log = tmp_path / "updates" / "apply-update.log"
+    log.parent.mkdir(parents=True)
+    log.write_text(
+        "helper started\n\n application process exited \nreplacement complete\n",
+        encoding="utf-8",
+    )
+
+    assert update.read_update_log(tmp_path) == [
+        "helper started",
+        "application process exited",
+        "replacement complete",
+    ]
+    assert update.read_update_log(tmp_path, limit=2) == [
+        "application process exited",
+        "replacement complete",
+    ]
+    assert update.read_update_log(tmp_path / "missing") == []
+
+
+def test_pending_download_reports_a_newer_exe(tmp_path: Path) -> None:
+    folder = tmp_path / "updates"
+    folder.mkdir()
+    (folder / "GateThemeStudio-0.2.20.exe").write_bytes(b"old")
+    (folder / "GateThemeStudio-0.2.38.exe").write_bytes(b"new")
+    (folder / "apply-update.log").write_text("x", encoding="utf-8")
+
+    pending = update.pending_download(tmp_path, "0.2.16")
+
+    assert pending is not None
+    assert pending["version"] == "0.2.38"
+    assert pending["size"] == 3
+    # Nothing to report when this build is already the newest download.
+    assert update.pending_download(tmp_path, "0.2.38") is None
+
+
+def test_pending_download_without_a_folder(tmp_path: Path) -> None:
+    assert update.pending_download(tmp_path / "missing", "0.2.16") is None
+
+
 def test_check_for_update_reads_the_release_assets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(update, "install_supported", lambda: True)
     client = FakeClient(
@@ -155,13 +203,26 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
 
     monkeypatch.setattr(update.subprocess, "Popen", fake_popen)
     script = update.launch_updater(
-        new, current_exe=target, restart_args=["--silent", "--restarted"], data_dir=tmp_path
+        new,
+        current_exe=target,
+        restart_args=["--silent", "--restarted"],
+        data_dir=tmp_path,
+        new_version="0.2.38",
     )
     text = script.read_text(encoding="utf-8-sig")
     assert "$restartArgs = @('--silent', '--restarted')" in text
     assert "Clear-PyInstallerEnvironment" in text
     assert "_PYI_APPLICATION_HOME_DIR" in text
     assert "_PYI_PARENT_PROCESS_LEVEL" in text
+    # A read-only copy was the usual reason the old helper gave up and came
+    # back as the previous version; it now clears the flag and keeps trying.
+    assert "IsReadOnly = $false" in text
+    assert "$i -lt 60" in text
+    # If the installed file still cannot be replaced, the new exe runs from
+    # the updates folder instead of silently restarting the old build.
+    assert "replacement failed; trying the downloaded copy" in text
+    assert "new process started from the updates folder" in text
+    assert "$version = '0.2.38'" in text
     # The helper runs with its workdir inside the updates folder. Relative
     # log/marker paths made it look for updates/updates/... and never signal
     # readiness, so the app timed out and stayed open after downloading.

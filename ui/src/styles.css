@@ -1330,6 +1330,29 @@ code {
   color: var(--err);
 }
 
+.update-log {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.update-log summary {
+  cursor: pointer;
+}
+
+.update-log pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: var(--radius);
+  background: var(--surface-soft);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* ---------- troubleshooting drawer ---------- */
 .drawer {
   position: fixed;

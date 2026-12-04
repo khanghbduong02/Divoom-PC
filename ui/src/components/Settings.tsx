@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { Settings as SettingsModel, SystemInfo, UpdateInfo } from "../types";
+import type {
+  Settings as SettingsModel,
+  SystemInfo,
+  UpdateInfo,
+  UpdateStatus,
+} from "../types";
 
 interface Props {
   open: boolean;
@@ -28,17 +33,44 @@ export default function Settings({ open, onClose }: Props) {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [manualPath, setManualPath] = useState<string | null>(null);
+  const [savingUpdate, setSavingUpdate] = useState(false);
+
+  const loadUpdateStatus = async () => {
+    try {
+      setUpdateStatus(await api.updateStatus());
+    } catch {
+      // The log is a diagnostic; never let it hide the update controls.
+    }
+  };
 
   const checkForUpdate = async () => {
     setCheckingUpdate(true);
     setUpdateError(null);
     try {
       setUpdate(await api.checkUpdate());
+      void loadUpdateStatus();
     } catch (caught) {
       setUpdate(null);
       setUpdateError(caught instanceof Error ? caught.message : String(caught));
+      void loadUpdateStatus();
     } finally {
       setCheckingUpdate(false);
+    }
+  };
+
+  const saveUpdateForManualInstall = async () => {
+    setSavingUpdate(true);
+    setUpdateError(null);
+    setManualPath(null);
+    try {
+      const saved = await api.downloadUpdate();
+      setManualPath(saved.path);
+    } catch (caught) {
+      setUpdateError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setSavingUpdate(false);
     }
   };
 
@@ -73,6 +105,7 @@ export default function Settings({ open, onClose }: Props) {
     } catch (caught) {
       setUpdateError(caught instanceof Error ? caught.message : String(caught));
       setInstallingUpdate(false);
+      void loadUpdateStatus();
     }
   };
 
@@ -91,6 +124,7 @@ export default function Settings({ open, onClose }: Props) {
         setError(caught instanceof Error ? caught.message : String(caught));
       }
     })();
+    setManualPath(null);
     void checkForUpdate();
   }, [open]);
 
@@ -438,7 +472,37 @@ export default function Settings({ open, onClose }: Props) {
                     {installingUpdate ? "Updating…" : "Update & restart"}
                   </button>
                 )}
+                {update?.available && update.install_supported && (
+                  <button
+                    type="button"
+                    className="button-small"
+                    disabled={savingUpdate || installingUpdate}
+                    onClick={() => void saveUpdateForManualInstall()}
+                  >
+                    {savingUpdate ? "Saving…" : "Save the exe instead"}
+                  </button>
+                )}
               </div>
+              {manualPath && (
+                <p className="hint">
+                  Saved to <code>{manualPath}</code>. Quit Gate Theme Studio from the tray
+                  icon, then run that file to replace this copy. Your panels and settings
+                  stay where they are.
+                </p>
+              )}
+              {updateStatus?.pending && (
+                <p className="hint is-error">
+                  Version {updateStatus.pending.version} was downloaded but the installed
+                  copy could not be replaced. Use “Save the exe instead”, or quit and run{" "}
+                  <code>{updateStatus.pending.path}</code>.
+                </p>
+              )}
+              {updateStatus && updateStatus.log.length > 0 && (
+                <details className="update-log">
+                  <summary>Last update attempt</summary>
+                  <pre>{updateStatus.log.slice(-12).join("\n")}</pre>
+                </details>
+              )}
               {update && !update.install_supported && (
                 <p className="hint">
                   In-app updates are available in the downloadable Windows app. This source

@@ -179,6 +179,18 @@ export interface UpdateInfo {
   tag: string | null;
 }
 
+export interface UpdateStatus {
+  log: string[];
+  log_path: string | null;
+  pending: { version: string; path: string; size: number } | null;
+}
+
+export interface ManualUpdate {
+  version: string | null;
+  path: string;
+  size: number;
+}
+
 export interface PresetMeta {
   id: string;
   name: string;

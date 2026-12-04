@@ -11,6 +11,8 @@ import type {
   SystemInfo,
   Theme,
   UpdateInfo,
+  UpdateStatus,
+  ManualUpdate,
 } from "./types";
 
 const TOKEN_KEY = "gate-studio-token";
@@ -142,6 +144,9 @@ export const api = {
   getSystem: () => request<SystemInfo>("/api/system"),
   health: () => request<{ ok: boolean; version: string }>("/api/health"),
   checkUpdate: () => request<UpdateInfo>("/api/update/check"),
+  updateStatus: () => request<UpdateStatus>("/api/update/status"),
+  downloadUpdate: () =>
+    request<ManualUpdate>("/api/update/download", { method: "POST" }),
   installUpdate: () =>
     request<{ started: boolean; version: string | null }>("/api/update/install", {
       method: "POST",

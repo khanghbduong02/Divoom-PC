@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,8 @@ GITHUB_REPO = "khanghbduong02/Divoom-PC"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 APP_ASSET_NAME = "GateThemeStudio.exe"
 CHECKSUM_ASSET_NAME = "GateThemeStudio.exe.sha256"
+UPDATE_LOG_NAME = "apply-update.log"
+UPDATE_SCRIPT_NAME = "apply-update.ps1"
 USER_AGENT = "GateThemeStudio-updater"
 REQUEST_TIMEOUT = 12.0
 DOWNLOAD_TIMEOUT = 180.0
@@ -62,6 +65,56 @@ class UpdateInfo:
 def install_supported() -> bool:
     """The portable exe can replace itself; a source checkout cannot."""
     return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
+def update_log_path(app_data_dir: Path | None) -> Path | None:
+    """Where the update helper writes what it did last time."""
+    if app_data_dir is None:
+        return None
+    return Path(app_data_dir) / "updates" / UPDATE_LOG_NAME
+
+
+def read_update_log(app_data_dir: Path | None, limit: int = 25) -> list[str]:
+    """The helper's last lines, so a failed update can explain itself."""
+    path = update_log_path(app_data_dir)
+    if path is None:
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    cleaned = [line.strip() for line in lines if line.strip()]
+    return cleaned[-max(1, limit) :]
+
+
+_PENDING_NAME = re.compile(r"^GateThemeStudio-(?P<version>\d[0-9A-Za-z._-]*)\.exe$")
+
+
+def pending_download(app_data_dir: Path | None, current_version: str) -> dict[str, object] | None:
+    """A newer exe that was downloaded but never installed.
+
+    The helper leaves the downloaded file behind when it cannot replace the
+    installed exe. Reporting it turns "the update did nothing" into something
+    the editor can show (and the next launch can retry).
+    """
+    if app_data_dir is None:
+        return None
+    folder = Path(app_data_dir) / "updates"
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return None
+    newest: dict[str, object] | None = None
+    for entry in entries:
+        match = _PENDING_NAME.match(entry.name)
+        if not match or not entry.is_file():
+            continue
+        version = match.group("version")
+        if not is_newer(version, current_version):
+            continue
+        if newest is None or is_newer(version, str(newest["version"])):
+            newest = {"version": version, "path": str(entry), "size": entry.stat().st_size}
+    return newest
 
 
 def _version_parts(value: str) -> tuple[int, ...]:
@@ -305,6 +358,7 @@ def _restart_args() -> list[str]:
 
 
 _TARGET_LINE = re.compile(r"^\$target\s*=\s*'((?:[^']|'')*)'\s*$", re.MULTILINE)
+_VERSION_LINE = re.compile(r"^\$version\s*=\s*'((?:[^']|'')*)'\s*$", re.MULTILINE)
 
 
 def _target_from_update_script(script: Path) -> Path | None:
@@ -318,6 +372,19 @@ def _target_from_update_script(script: Path) -> Path | None:
         return None
     value = match.group(1).replace("''", "'").strip()
     return Path(value) if value else None
+
+
+def _version_from_update_script(script: Path) -> str | None:
+    """Read the version a kept-behind helper script was installing."""
+    try:
+        text = script.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    match = _VERSION_LINE.search(text)
+    if not match:
+        return None
+    value = match.group(1).replace("''", "'").strip()
+    return value or None
 
 
 def _clean_pyinstaller_environment() -> dict[str, str]:
@@ -351,12 +418,25 @@ def recover_from_failed_update() -> bool:
     if sys.platform != "win32" or not getattr(sys, "frozen", False):
         return False
     here = Path(sys.executable).resolve()
-    target = _target_from_update_script(here.parent / "apply-update.ps1")
+    script = here.parent / UPDATE_SCRIPT_NAME
+    target = _target_from_update_script(script)
     if target is None:
+        return False
+    # The script is only kept after a failed replacement, and it names the
+    # version it was installing. An older script must never copy itself over
+    # an install that has since moved on.
+    script_version = _version_from_update_script(script)
+    if script_version is not None and script_version != __version__:
         return False
     target = target.resolve()
     if target == here or not target.is_file():
         return False
+    try:
+        # A read-only copy (common after unzipping or a backup tool) is the
+        # usual reason the helper could not replace it in the first place.
+        target.chmod(target.stat().st_mode | stat.S_IWRITE)
+    except OSError:
+        pass
     try:
         shutil.copy2(here, target)
     except OSError:
@@ -386,6 +466,7 @@ def launch_updater(
     current_exe: Path | None = None,
     restart_args: list[str] | None = None,
     data_dir: Path | None = None,
+    new_version: str | None = None,
 ) -> Path:
     """Start a detached PowerShell helper that replaces the exe after exit."""
     if sys.platform != "win32":
@@ -414,6 +495,7 @@ def launch_updater(
                 "$ErrorActionPreference = 'Stop'",
                 f"$target = {_ps_quote(target)}",
                 f"$new = {_ps_quote(new_exe)}",
+                f"$version = {_ps_quote(new_version or '')}",
                 f"$backup = {_ps_quote(str(target) + '.old')}",
                 f"$selfPid = {os.getpid()}",
                 f"$restartArgs = {arg_array}",
@@ -434,9 +516,12 @@ def launch_updater(
                 "Write-UpdateLog 'application process exited'",
                 "Start-Sleep -Milliseconds 600",
                 "$replaced = $false",
-                "for ($i = 0; $i -lt 40; $i++) {",
+                "for ($i = 0; $i -lt 60; $i++) {",
                 "  try {",
                 "    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction Stop }",
+                "    if (Test-Path -LiteralPath $target) {",
+                "      try { (Get-Item -LiteralPath $target).IsReadOnly = $false } catch {}",
+                "    }",
                 "    Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop",
                 "    Copy-Item -LiteralPath $new -Destination $target -Force -ErrorAction Stop",
                 "    $replaced = $true",
@@ -469,13 +554,36 @@ def launch_updater(
                 "      Write-UpdateLog 'fallback process started'",
                 "    }",
                 "  }",
-                "} elseif (Test-Path -LiteralPath $backup) {",
-                "  Write-UpdateLog 'replacement failed; starting the previous version'",
-                "  Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue",
-                "  Clear-PyInstallerEnvironment",
-                "  $fallbackArgs = @{ FilePath = $target; WorkingDirectory = (Split-Path -Parent $target) }",
-                "  if ($restartArgs.Count -gt 0) { $fallbackArgs.ArgumentList = $restartArgs }",
-                "  Start-Process @fallbackArgs",
+                "} else {",
+                "  # The installed file could not be replaced (read-only, locked by a",
+                "  # scanner, or a folder this user cannot write). Start the downloaded",
+                "  # copy in place instead of silently coming back as the old version:",
+                "  # it runs the new code, and its own recovery step retries the copy on",
+                "  # every launch while this script is still here.",
+                "  Write-UpdateLog 'replacement failed; trying the downloaded copy'",
+                "  $startedNew = $false",
+                "  if (Test-Path -LiteralPath $new) {",
+                "    try {",
+                "      Clear-PyInstallerEnvironment",
+                "      $newArgs = @{ FilePath = $new; WorkingDirectory = (Split-Path -Parent $new) }",
+                "      if ($restartArgs.Count -gt 0) { $newArgs.ArgumentList = $restartArgs }",
+                "      Start-Process @newArgs -ErrorAction Stop",
+                "      Write-UpdateLog 'new process started from the updates folder'",
+                "      $startedNew = $true",
+                "    } catch {",
+                "      Write-UpdateLog ('could not start the downloaded copy: ' + $_)",
+                "    }",
+                "  }",
+                "  if (-not $startedNew -and (Test-Path -LiteralPath $backup)) {",
+                "    Write-UpdateLog 'starting the previous version'",
+                "    Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue",
+                "    Clear-PyInstallerEnvironment",
+                "    $fallbackArgs = @{ FilePath = $target; WorkingDirectory = (Split-Path -Parent $target) }",
+                "    if ($restartArgs.Count -gt 0) { $fallbackArgs.ArgumentList = $restartArgs }",
+                "    Start-Process @fallbackArgs",
+                "  }",
+                "  Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue",
+                "  exit 1",
                 "}",
                 "Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue",
                 "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
@@ -545,7 +653,10 @@ __all__ = [
     "install_supported",
     "is_newer",
     "launch_updater",
+    "pending_download",
+    "read_update_log",
     "recover_from_failed_update",
     "restarted_by_updater",
     "schedule_app_exit",
+    "update_log_path",
 ]

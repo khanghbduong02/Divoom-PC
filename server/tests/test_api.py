@@ -25,7 +25,7 @@ from gate_studio.device.external import ExternalSnapshot
 from gate_studio.library import SavedLibrary
 from gate_studio.models import Layer, Panel, PausedPanel
 from gate_studio.native import NativePanel
-from gate_studio.update import UpdateInfo
+from gate_studio.update import UpdateError, UpdateInfo
 
 
 @pytest.fixture()
@@ -1495,3 +1495,97 @@ def test_a_push_waiting_for_the_lock_does_not_overwrite_the_offline_panels(
     finally:
         state.stop_pusher()
         state.offline_until = 0
+
+
+def _update_info(**overrides: object) -> UpdateInfo:
+    values: dict[str, object] = {
+        "current_version": "0.2.38",
+        "latest_version": "0.2.40",
+        "available": True,
+        "can_install": True,
+        "install_supported": True,
+        "download_url": "https://example.test/app.exe",
+        "checksum_url": None,
+        "checksum": "a" * 64,
+        "download_size": 3,
+        "notes": None,
+        "tag": "v0.2.40",
+    }
+    values.update(overrides)
+    return UpdateInfo(**values)  # type: ignore[arg-type]
+
+
+def test_update_status_shows_the_helper_log_and_a_pending_download(
+    client: TestClient, store: ConfigStore
+) -> None:
+    updates = store.data_dir / "updates"
+    updates.mkdir(parents=True)
+    (updates / "apply-update.log").write_text(
+        "helper started\nreplacement failed; trying the downloaded copy\n",
+        encoding="utf-8",
+    )
+    (updates / "GateThemeStudio-9.9.9.exe").write_bytes(b"exe")
+
+    body = client.get("/api/update/status").json()
+
+    assert body["log"] == [
+        "helper started",
+        "replacement failed; trying the downloaded copy",
+    ]
+    assert body["pending"]["version"] == "9.9.9"
+    assert body["log_path"].endswith("apply-update.log")
+
+
+def test_update_status_without_a_log(client: TestClient) -> None:
+    body = client.get("/api/update/status").json()
+    assert body["log"] == []
+    assert body["pending"] is None
+
+
+def test_update_download_saves_the_exe_for_a_manual_install(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved = tmp_path / "GateThemeStudio-0.2.40.exe"
+    saved.write_bytes(b"exe")
+    monkeypatch.setattr("gate_studio.api.check_for_update", lambda: _update_info())
+    monkeypatch.setattr(
+        "gate_studio.api.download_update", lambda info, folder: saved
+    )
+
+    response = client.post("/api/update/download")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "version": "0.2.40",
+        "path": str(saved),
+        "size": 3,
+    }
+
+
+def test_update_download_reports_a_failed_download(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(info: object, folder: object) -> None:
+        raise UpdateError("The update download was interrupted.")
+
+    monkeypatch.setattr("gate_studio.api.check_for_update", lambda: _update_info())
+    monkeypatch.setattr("gate_studio.api.download_update", fail)
+
+    response = client.post("/api/update/download")
+
+    assert response.status_code == 502
+    assert "interrupted" in response.json()["detail"]
+
+
+def test_a_failed_update_does_not_block_the_next_attempt(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreachable() -> UpdateInfo:
+        raise UpdateError("Could not reach GitHub to check for updates.")
+
+    monkeypatch.setattr("gate_studio.api.check_for_update", unreachable)
+
+    # The single-install lock must be released when nothing was started; a
+    # second press has to report the same real error, not "already installing".
+    assert client.post("/api/update/install").status_code == 503
+    assert client.post("/api/update/install").status_code == 503

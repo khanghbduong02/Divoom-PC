@@ -68,10 +68,17 @@ and choose **Open editor**. To stop it for good, right-click the tray icon and c
 With the tray icon you can also: open the editor, send immediately, pause/resume all
 updates, and open Settings.
 
-**Updating:** v0.2.10 and newer replace themselves and restart the new version. Builds
-before v0.2.10 (including v0.2.4–v0.2.9) may stop after downloading an update instead of
-relaunching; close the old app and run the downloaded exe once. After that, in-app
-updates restart automatically.
+**Updating:** the app replaces its own exe and restarts the new version. The updater
+that runs is the copy already on that PC, so a copy that cannot replace itself (a
+read-only file, a scanner holding it, a folder the account cannot write) cannot install
+the fix either. That is why an update can need one manual step on an older PC:
+**Settings → Updates → Save the exe instead**, quit Gate Theme Studio from the tray
+icon, then run the saved file. **Last update attempt** in the same panel shows exactly
+what the helper did, and the same log is in
+`%APPDATA%\GateThemeStudio\updates\apply-update.log`. A downloaded update that could
+not be installed is listed there too, and the next start retries the copy. Builds
+before v0.2.10 may stop after downloading instead of relaunching; for those, close the
+old app and run the downloaded exe once.
 
 **Use it from your phone:** Settings → *Allow LAN access (phones and other devices)*
 → restart the app → open the phone address it prints. The same LAN access lets the Gate

@@ -82,7 +82,10 @@ from .update import (
     check_for_update,
     download_update,
     launch_updater,
+    pending_download,
+    read_update_log,
     schedule_app_exit,
+    update_log_path,
 )
 
 log = logging.getLogger(__name__)
@@ -130,6 +133,11 @@ class AppState:
             self.config.applied_theme = self.applied_theme.model_copy(deep=True)
             self.save()
         self.collector = collector or SensorCollector()
+        #: Only one replacement may be in flight: a second click used to start a
+        #: second helper, and two helpers fighting over the same file is how an
+        #: update ends up half applied. The app exits seconds later, so the lock
+        #: is never released on the success path.
+        self.update_install_lock = Lock()
         self.ids = FrameIds()
         self.frames_since_reset = 0
         self._transport: DeviceTransport | None = None
@@ -1786,29 +1794,89 @@ def create_app(
         except UpdateError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.post("/api/update/install")
-    def update_install() -> dict[str, object]:
+    @app.get("/api/update/status")
+    def update_status() -> dict[str, object]:
+        """What the last update attempt did, and any exe it left behind."""
+        log_path = update_log_path(store.data_dir)
+        return {
+            "log": read_update_log(store.data_dir),
+            "log_path": str(log_path) if log_path else None,
+            "pending": pending_download(store.data_dir, __version__),
+        }
+
+    @app.post("/api/update/download")
+    def update_download() -> dict[str, object]:
+        """Save the release exe somewhere the user can run it by hand.
+
+        The in-app helper cannot always replace a running exe (a read-only
+        file, a scanner holding it, a folder this account cannot write). This
+        path always works: the file lands in Downloads and the editor says
+        exactly where it is.
+        """
         try:
             info = check_for_update()
         except UpdateError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if not info.available:
             raise HTTPException(status_code=409, detail="Gate Theme Studio is already up to date.")
-        if not info.can_install:
+        if not info.install_supported:
             raise HTTPException(
                 status_code=409,
-                detail="Updates can only be installed from the packaged Windows app.",
+                detail="The download is a Windows app; this copy is a source checkout.",
             )
+        folder = Path.home() / "Downloads"
+        if not folder.is_dir():
+            folder = store.data_dir / "updates"
         try:
-            new_exe = download_update(info, store.data_dir / "updates")
+            saved = download_update(info, folder)
         except UpdateError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {
+            "version": info.latest_version,
+            "path": str(saved),
+            "size": saved.stat().st_size,
+        }
+
+    @app.post("/api/update/install")
+    def update_install() -> dict[str, object]:
+        if not state.update_install_lock.acquire(blocking=False):
+            raise HTTPException(
+                status_code=409,
+                detail="An update is already being installed. Gate Theme Studio is restarting.",
+            )
+        started = False
         try:
-            launch_updater(new_exe, data_dir=store.data_dir / "updates")
-        except UpdateError as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        schedule_app_exit()
-        return {"started": True, "version": info.latest_version}
+            try:
+                info = check_for_update()
+            except UpdateError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            if not info.available:
+                raise HTTPException(
+                    status_code=409, detail="Gate Theme Studio is already up to date."
+                )
+            if not info.can_install:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Updates can only be installed from the packaged Windows app.",
+                )
+            try:
+                new_exe = download_update(info, store.data_dir / "updates")
+            except UpdateError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            try:
+                launch_updater(
+                    new_exe,
+                    data_dir=store.data_dir / "updates",
+                    new_version=info.latest_version,
+                )
+            except UpdateError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            schedule_app_exit()
+            started = True
+            return {"started": True, "version": info.latest_version}
+        finally:
+            if not started:
+                state.update_install_lock.release()
 
     # -- device --------------------------------------------------------
     @app.post("/api/device/probe")

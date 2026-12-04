@@ -1312,7 +1312,8 @@ def test_offline_push_blanks_every_metric(client: TestClient, monkeypatch) -> No
 
     assert state.show_pc_offline("test shutdown") is True
 
-    # Numbers go first, with the general face that has the '-' placeholder.
+    # The raster goes first; the text items follow so a device that keeps its
+    # item layer cannot draw an old reading over the offline picture.
     assert [entry["panel"] for entry in transport.items] == [0, 1]
     assert [entry["text"] for entry in transport.items] == [["--"], ["--"]]
     # 80 is the general 5x7 face (temperature placeholder); 32 is the general
@@ -1372,6 +1373,9 @@ def test_an_offline_push_that_runs_out_of_time_claims_nothing(
     # second item list ran out of time, and the push must not claim success.
     assert [entry["panels"] for entry in transport.singles] == [[1]]
     assert len(transport.items) == 1
+    # Its artwork is gone even though the push as a whole failed, so the next
+    # live push must install the design again, not text over zeroed bars.
+    assert set(state.native_layouts) == {0}
 
 
 def test_offline_endpoint_round_trip(client: TestClient, monkeypatch) -> None:

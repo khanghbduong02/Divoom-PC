@@ -379,7 +379,7 @@ class AppState:
                 for index in targets
                 if index not in native or bool(snapshot_layers(theme.panels[index]))
             ]
-            def remaining() -> float:
+            def time_left() -> float:
                 """Never let one request outlast the little time we have."""
                 return min(timeout, max(0.25, deadline - time.monotonic()))
 
@@ -397,13 +397,24 @@ class AppState:
                         history={},
                         temperature_unit=unit,
                     )
-                    _push(
+                    results = _push(
                         self,
                         raster,
                         images,
                         transport=transport,
-                        timeout=remaining(),
+                        timeout=time_left(),
+                        deadline=deadline,
                     )
+                    if len(results) != len(raster):
+                        complete = False
+                    # The device now shows the offline picture for these
+                    # panels, so drop their live layout even if a later text
+                    # send runs out of time.  Otherwise the next push would
+                    # put live numbers over the zeroed bars and graphs.
+                    for index in raster:
+                        self.native_layouts.pop(index, None)
+                        self.last_frames.pop(index, None)
+                    self.native_setup_at = 0.0
             # Blank the live numbers too: the frame above contains them as
             # pixels, but a device that keeps its old item layer would draw the
             # previous reading on top of it.
@@ -414,7 +425,7 @@ class AppState:
                 items = build_items(theme.panels[index], values, now, unit)
                 if not items:
                     continue
-                transport.send_item_list(index, items, timeout=remaining())
+                transport.send_item_list(index, items, timeout=time_left())
                 log.info(
                     "offline panel %d: %s",
                     index,
@@ -428,18 +439,9 @@ class AppState:
 
             # Set the hold while this thread still owns the push lock, or the
             # update loop could send one live reading between the release and
-            # the assignment.
-            #
-            # The live layouts of redrawn panels pointed at artwork the device
-            # no longer shows, so a returning PC has to install those designs
-            # again rather than send text on top of the offline image.
-            # Text-only panels keep their layout and come back with a
-            # flash-free text update.
-            for index in raster:
-                self.native_layouts.pop(index, None)
-                self.last_frames.pop(index, None)
-            if raster:
-                self.native_setup_at = 0.0
+            # the assignment.  Text-only panels keep their layout and come
+            # back with a flash-free text update; the redrawn panels were
+            # invalidated above.
             self.metrics_offline = True
             self.offline_since = time.time()
             self.offline_reason = reason
@@ -1264,6 +1266,7 @@ def _push(
     images: list,
     transport: DeviceTransport | None = None,
     timeout: float | None = None,
+    deadline: float | None = None,
 ) -> list[dict[str, object]]:
     with state.frame_lock:
         if transport is None:
@@ -1299,6 +1302,8 @@ def _push(
                 # the panels rather than leaving the display behind.
                 log.warning("Draw/CommandList rejected; using single-panel sends")
                 for index, payload in frames:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                     result = _send_panel(state, transport, payload, index, timeout)
                     state.last_frames[index] = payload
                     results.append(result)

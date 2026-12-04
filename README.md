@@ -313,8 +313,8 @@ placeholder is used when the PC itself is going away: a normal shutdown, restart
 sign-out or sleep makes the agent send one last update per panel first (numbers
 `--`, bars, gauges and graphs empty; a text-only panel needs no picture reload), so
 the Gate cannot keep showing the last readings as if it were still connected. Quitting the app does the same. A hard power
-cut or a lost network link cannot be announced — only a running agent can update the
-device — so the last picture stays until the PC comes back. Windows has
+cut, a force-killed app or a lost network link cannot be announced — only a running
+agent can update the device — so the last picture stays until the PC comes back. Windows has
 no unprivileged CPU-temperature API, so CPU temperature needs **LibreHardwareMonitor**
 running as administrator with its local web server on (Options → Remote Web Server →
 Run). The agent reads `http://127.0.0.1:8085/data.json` every two seconds. LibreHardwareMonitor
@@ -388,9 +388,9 @@ Browser UI (React)  ──HTTP/WS──▶  Agent (FastAPI)  ──HTTP──▶
   headless quit) make the agent send one last offline update per panel, with every metric
   at `--` or zero, and hold the push loop long enough that a final live reading cannot
   overwrite it. The hold is re-checked after the push lock, so an update that was already
-  waiting cannot undo the offline frame. The text items are blanked before the frames, so a device that keeps its
-  item layer never shows an old number above the offline picture. The next live push
-  installs the native artwork again.
+  waiting cannot undo the offline frame. A redrawn frame goes first; its numbers are also
+  sent as text items afterwards, so a device that keeps its item layer cannot draw the old
+  readings over the offline picture. The next live push installs the native artwork again.
 - **Single instance**: launching the exe again detects the running agent and just opens
   the editor instead of starting a second copy.
 - **Autostart** is a per-user `Run` entry, so no admin rights are involved.

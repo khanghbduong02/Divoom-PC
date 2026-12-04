@@ -284,3 +284,34 @@ def test_probe_endpoint_reports_token_without_failing(fake_gate: int, monkeypatc
     outcome = probe_endpoint("127.0.0.1", HW402, None)
     assert outcome.ok is False
     assert outcome.kind == DeviceErrorKind.TOKEN.value
+
+
+class _TimeoutClient:
+    """Records the timeout each request was sent with."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+
+    def post(self, *args: object, **kwargs: object) -> httpx.Response:
+        self.timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
+        return httpx.Response(200, json={"error_code": 0, "ReturnCode": 0})
+
+
+def test_one_request_can_shorten_the_transport_timeout() -> None:
+    """A shutdown push gives each request only the time it has left."""
+    client = _TimeoutClient()
+    transport = DeviceTransport(
+        "192.0.2.1", 9000, None, HW402, timeout=12.0, client=client
+    )
+
+    transport.send_frame(b"jpeg", [0], 1, timeout=0.75)
+    assert client.timeouts == [0.75]
+
+    transport.send_item_list(
+        0, [{"TextString": "--", "type": 22}], timeout=1.25
+    )
+    assert client.timeouts[-1] == 1.25
+
+    transport.send_frame(b"jpeg", [0], 2)
+    assert client.timeouts[-1] == 12.0
+    transport.close()

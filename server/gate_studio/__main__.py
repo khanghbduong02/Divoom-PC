@@ -25,7 +25,7 @@ from .config import ConfigStore
 from .device import discover_cloud
 from .device.errors import DeviceError
 from .sensor_setup import ensure_sensor_helper
-from .update import recover_from_failed_update, restarted_by_updater
+from .update import recover_from_failed_update, restarted_by_updater, running_from_update_folder
 
 log = logging.getLogger("gate_studio")
 
@@ -285,7 +285,13 @@ def main(argv: list[str] | None = None) -> None:
     # source checkouts do not touch the registry unless the user flips the
     # switch in Settings.
     if getattr(sys, "frozen", False) and not args.no_autostart:
-        desktop.set_autostart(config.settings.autostart)
+        if running_from_update_folder(store.data_dir):
+            # This copy lives in the app-data folder because its install could
+            # not be replaced. Leave the login entry pointing at the real
+            # install; recovery moves the new file there on a later start.
+            log.info("running from the updates folder; leaving the login entry alone")
+        else:
+            desktop.set_autostart(config.settings.autostart)
 
     # An installed helper is started even when the app itself was launched at
     # login.  Only a normal windowed launch may show the one-time UAC prompt.

@@ -79,11 +79,14 @@ from .render.renderer import render_test_panel
 from .sensors import SensorCollector
 from .update import (
     UpdateError,
+    UpdateInfo,
     check_for_update,
     download_update,
     launch_updater,
     pending_download,
+    pending_install,
     read_update_log,
+    running_from_update_folder,
     schedule_app_exit,
     update_log_path,
 )
@@ -1787,6 +1790,27 @@ def create_app(
         return {"shown": shown, "offline": state.offline_status()}
 
     # -- updates -------------------------------------------------------
+    def _latest_or_error(*, needs_installer: bool) -> UpdateInfo:
+        """The latest release, or the HTTP answer that explains why not."""
+        try:
+            info = check_for_update()
+        except UpdateError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if not info.available:
+            raise HTTPException(status_code=409, detail="Gate Theme Studio is already up to date.")
+        if needs_installer and not info.install_supported:
+            raise HTTPException(
+                status_code=409,
+                detail="Updates are a Windows app; this copy is a source checkout.",
+            )
+        return info
+
+    def _download_or_error(info: UpdateInfo, folder: Path) -> Path:
+        try:
+            return download_update(info, folder)
+        except UpdateError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @app.get("/api/update/check")
     def update_check() -> dict[str, object]:
         try:
@@ -1802,6 +1826,8 @@ def create_app(
             "log": read_update_log(store.data_dir),
             "log_path": str(log_path) if log_path else None,
             "pending": pending_download(store.data_dir, __version__),
+            "install_pending": pending_install(store.data_dir),
+            "running_from_updates": running_from_update_folder(store.data_dir),
         }
 
     @app.post("/api/update/download")
@@ -1813,24 +1839,16 @@ def create_app(
         path always works: the file lands in Downloads and the editor says
         exactly where it is.
         """
+        if not state.update_install_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="An update is already running.")
         try:
-            info = check_for_update()
-        except UpdateError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        if not info.available:
-            raise HTTPException(status_code=409, detail="Gate Theme Studio is already up to date.")
-        if not info.install_supported:
-            raise HTTPException(
-                status_code=409,
-                detail="The download is a Windows app; this copy is a source checkout.",
-            )
-        folder = Path.home() / "Downloads"
-        if not folder.is_dir():
-            folder = store.data_dir / "updates"
-        try:
-            saved = download_update(info, folder)
-        except UpdateError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            info = _latest_or_error(needs_installer=True)
+            folder = Path.home() / "Downloads"
+            if not folder.is_dir():
+                folder = store.data_dir / "updates"
+            saved = _download_or_error(info, folder)
+        finally:
+            state.update_install_lock.release()
         return {
             "version": info.latest_version,
             "path": str(saved),
@@ -1846,23 +1864,8 @@ def create_app(
             )
         started = False
         try:
-            try:
-                info = check_for_update()
-            except UpdateError as exc:
-                raise HTTPException(status_code=503, detail=str(exc)) from exc
-            if not info.available:
-                raise HTTPException(
-                    status_code=409, detail="Gate Theme Studio is already up to date."
-                )
-            if not info.can_install:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Updates can only be installed from the packaged Windows app.",
-                )
-            try:
-                new_exe = download_update(info, store.data_dir / "updates")
-            except UpdateError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            info = _latest_or_error(needs_installer=True)
+            new_exe = _download_or_error(info, store.data_dir / "updates")
             try:
                 launch_updater(
                     new_exe,

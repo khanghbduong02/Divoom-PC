@@ -1540,6 +1540,39 @@ def test_update_status_without_a_log(client: TestClient) -> None:
     body = client.get("/api/update/status").json()
     assert body["log"] == []
     assert body["pending"] is None
+    assert body["install_pending"] is None
+
+
+def test_update_status_reports_a_pending_install(
+    client: TestClient, store: ConfigStore
+) -> None:
+    marker = store.data_dir / "updates" / "install-pending.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text(
+        json.dumps({"version": "0.2.39", "target": "C:\\Apps\\GateThemeStudio.exe"}),
+        encoding="utf-8",
+    )
+
+    body = client.get("/api/update/status").json()
+
+    assert body["install_pending"] == {
+        "version": "0.2.39",
+        "target": "C:\\Apps\\GateThemeStudio.exe",
+    }
+
+
+def test_a_second_update_request_is_rejected_while_one_runs(
+    client: TestClient,
+) -> None:
+    state = client.app.state.gate
+    assert state.update_install_lock.acquire(blocking=False)
+    try:
+        install = client.post("/api/update/install")
+        assert install.status_code == 409
+        assert "already" in install.json()["detail"]
+        assert client.post("/api/update/download").status_code == 409
+    finally:
+        state.update_install_lock.release()
 
 
 def test_update_download_saves_the_exe_for_a_manual_install(

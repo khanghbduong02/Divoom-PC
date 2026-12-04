@@ -490,7 +490,17 @@ export default function Settings({ open, onClose }: Props) {
                   stay where they are.
                 </p>
               )}
-              {updateStatus?.pending && (
+              {updateStatus?.install_pending && (
+                <p className="hint is-error">
+                  This session is running the downloaded copy of{" "}
+                  {updateStatus.install_pending.version}. The installed file at{" "}
+                  <code>{updateStatus.install_pending.target}</code> is still the old
+                  version and could not be replaced. Use “Save the exe instead”, then quit
+                  and run the saved file in its place so the next start uses the new
+                  version.
+                </p>
+              )}
+              {updateStatus?.pending && !updateStatus.install_pending && (
                 <p className="hint is-error">
                   Version {updateStatus.pending.version} was downloaded but the installed
                   copy could not be replaced. Use “Save the exe instead”, or quit and run{" "}

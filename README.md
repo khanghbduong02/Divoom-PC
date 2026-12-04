@@ -71,14 +71,17 @@ updates, and open Settings.
 **Updating:** the app replaces its own exe and restarts the new version. The updater
 that runs is the copy already on that PC, so a copy that cannot replace itself (a
 read-only file, a scanner holding it, a folder the account cannot write) cannot install
-the fix either. That is why an update can need one manual step on an older PC:
-**Settings → Updates → Save the exe instead**, quit Gate Theme Studio from the tray
-icon, then run the saved file. **Last update attempt** in the same panel shows exactly
-what the helper did, and the same log is in
-`%APPDATA%\GateThemeStudio\updates\apply-update.log`. A downloaded update that could
-not be installed is listed there too, and the next start retries the copy. Builds
-before v0.2.10 may stop after downloading instead of relaunching; for those, close the
-old app and run the downloaded exe once.
+the fix either. If an update does not take, replace the exe by hand: quit Gate Theme
+Studio from the tray icon, download the latest exe from the
+[download page](https://site-5b02d7b84842479d9d6e7cd6dfc76009.freebuff.page), and put it
+in place of the old file. Builds from v0.2.38 also offer **Settings → Updates → Save the
+exe instead**, list a downloaded update they could not install, and show the helper's
+last attempt (the same log is in
+`%APPDATA%\GateThemeStudio\updates\apply-update.log`). When the installed file still
+cannot be replaced, that build runs the downloaded copy for the session, says so in
+Settings, and retries the copy on the next start. Builds before v0.2.10 may stop after
+downloading instead of relaunching; for those, close the old app and run the downloaded
+exe once.
 
 **Use it from your phone:** Settings → *Allow LAN access (phones and other devices)*
 → restart the app → open the phone address it prints. The same LAN access lets the Gate

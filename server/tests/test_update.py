@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -100,6 +102,116 @@ def test_pending_download_reports_a_newer_exe(tmp_path: Path) -> None:
 
 def test_pending_download_without_a_folder(tmp_path: Path) -> None:
     assert update.pending_download(tmp_path / "missing", "0.2.16") is None
+
+
+def _recovery_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    script_version: str | None = None,
+) -> tuple[Path, Path, Path, Path]:
+    """A downloaded exe beside the script an interrupted helper left behind."""
+    stamp = script_version or update.__version__
+    updates = tmp_path / "updates"
+    updates.mkdir()
+    # The installed copy exists first; the download is newer, as in a real run.
+    target = tmp_path / "GateThemeStudio.exe"
+    target.write_bytes(b"old build")
+    here = updates / f"GateThemeStudio-{update.__version__}.exe"
+    here.write_bytes(b"new build")
+    script = updates / "apply-update.ps1"
+    script.write_text(
+        f"$target = '{target}'\n$version = '{stamp}'\n", encoding="utf-8-sig"
+    )
+    monkeypatch.setattr(update.sys, "executable", str(here))
+    monkeypatch.setattr(update.sys, "frozen", True, raising=False)
+    return here, target, script, updates
+
+
+def test_recover_from_failed_update_installs_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        update.subprocess, "Popen", lambda argv, **kwargs: started.append(argv)
+    )
+
+    assert update.recover_from_failed_update() is True
+
+    assert target.read_bytes() == b"new build"
+    assert started and started[0][0] == str(target)
+    # The script must not survive a successful recovery: a leftover would copy
+    # this exe over a newer install at the next launch.
+    assert not script.exists()
+    assert not (updates / "install-pending.json").exists()
+
+
+def test_recover_from_failed_update_ignores_a_script_for_another_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    _here, target, _script, updates = _recovery_fixture(
+        tmp_path, monkeypatch, script_version="0.2.20"
+    )
+
+    assert update.recover_from_failed_update() is False
+    assert target.read_bytes() == b"old build"
+    assert not (updates / "install-pending.json").exists()
+
+
+def test_recover_from_failed_update_never_downgrades_a_newer_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    _here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
+    future = datetime.now(timezone.utc).timestamp() + 600
+    os.utime(target, (future, future))
+
+    assert update.recover_from_failed_update() is False
+    assert target.read_bytes() == b"old build"
+    assert not script.exists()
+    assert not (updates / "install-pending.json").exists()
+
+
+def test_recover_from_failed_update_marks_a_copy_that_still_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    _here, target, _script, updates = _recovery_fixture(tmp_path, monkeypatch)
+
+    def locked(source: object, destination: object) -> None:
+        raise OSError("in use by another process")
+
+    monkeypatch.setattr(update.shutil, "copy2", locked)
+
+    assert update.recover_from_failed_update() is False
+    assert target.read_bytes() == b"old build"
+    marker = json.loads((updates / "install-pending.json").read_text(encoding="utf-8"))
+    assert marker["version"] == update.__version__
+    assert marker["target"] == str(target)
+    assert update.pending_install(tmp_path) == {
+        "version": update.__version__,
+        "target": str(target),
+    }
+
+
+def test_running_from_update_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    updates = tmp_path / "updates"
+    updates.mkdir()
+    monkeypatch.setattr(update.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(update.sys, "executable", str(updates / "GateThemeStudio-0.2.39.exe"))
+    assert update.running_from_update_folder(tmp_path) is True
+
+    monkeypatch.setattr(update.sys, "executable", str(tmp_path / "GateThemeStudio.exe"))
+    assert update.running_from_update_folder(tmp_path) is False
+    monkeypatch.setattr(update.sys, "frozen", False, raising=False)
+    assert update.running_from_update_folder(tmp_path) is False
 
 
 def test_check_for_update_reads_the_release_assets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,7 +319,7 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
         current_exe=target,
         restart_args=["--silent", "--restarted"],
         data_dir=tmp_path,
-        new_version="0.2.38",
+        new_version=update.__version__,
     )
     text = script.read_text(encoding="utf-8-sig")
     assert "$restartArgs = @('--silent', '--restarted')" in text
@@ -222,7 +334,7 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
     # the updates folder instead of silently restarting the old build.
     assert "replacement failed; trying the downloaded copy" in text
     assert "new process started from the updates folder" in text
-    assert "$version = '0.2.38'" in text
+    assert f"$version = '{update.__version__}'" in text
     # The helper runs with its workdir inside the updates folder. Relative
     # log/marker paths made it look for updates/updates/... and never signal
     # readiness, so the app timed out and stayed open after downloading.

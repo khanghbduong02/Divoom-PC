@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ APP_ASSET_NAME = "GateThemeStudio.exe"
 CHECKSUM_ASSET_NAME = "GateThemeStudio.exe.sha256"
 UPDATE_LOG_NAME = "apply-update.log"
 UPDATE_SCRIPT_NAME = "apply-update.ps1"
+INSTALL_PENDING_NAME = "install-pending.json"
 USER_AGENT = "GateThemeStudio-updater"
 REQUEST_TIMEOUT = 12.0
 DOWNLOAD_TIMEOUT = 180.0
@@ -90,6 +92,47 @@ def read_update_log(app_data_dir: Path | None, limit: int = 25) -> list[str]:
 _PENDING_NAME = re.compile(r"^GateThemeStudio-(?P<version>\d[0-9A-Za-z._-]*)\.exe$")
 
 
+def running_from_update_folder(app_data_dir: Path | None) -> bool:
+    """Whether this copy is the downloaded fallback, not the installed app."""
+    if app_data_dir is None or not getattr(sys, "frozen", False):
+        return False
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        updates = (Path(app_data_dir) / "updates").resolve()
+    except OSError:
+        return False
+    return exe_dir == updates
+
+
+def pending_install(app_data_dir: Path | None) -> dict[str, object] | None:
+    """Whether the installed exe still needs replacing by hand.
+
+    The helper and the recovery step write this after a failed copy so the
+    editor can say it is running the downloaded copy while the installed file
+    is still old, instead of looking like a normal session.
+    """
+    if app_data_dir is None:
+        return None
+    marker = Path(app_data_dir) / "updates" / INSTALL_PENDING_NAME
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not data.get("target"):
+        return None
+    return {"version": str(data.get("version") or ""), "target": str(data["target"])}
+
+
+def _write_install_pending(marker: Path, target: Path) -> None:
+    try:
+        marker.write_text(
+            json.dumps({"version": __version__, "target": str(target)}, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def pending_download(app_data_dir: Path | None, current_version: str) -> dict[str, object] | None:
     """A newer exe that was downloaded but never installed.
 
@@ -112,8 +155,13 @@ def pending_download(app_data_dir: Path | None, current_version: str) -> dict[st
         version = match.group("version")
         if not is_newer(version, current_version):
             continue
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            # The helper may clean the folder while this runs.
+            continue
         if newest is None or is_newer(version, str(newest["version"])):
-            newest = {"version": version, "path": str(entry), "size": entry.stat().st_size}
+            newest = {"version": version, "path": str(entry), "size": size}
     return newest
 
 
@@ -418,7 +466,9 @@ def recover_from_failed_update() -> bool:
     if sys.platform != "win32" or not getattr(sys, "frozen", False):
         return False
     here = Path(sys.executable).resolve()
-    script = here.parent / UPDATE_SCRIPT_NAME
+    updates_dir = here.parent
+    script = updates_dir / UPDATE_SCRIPT_NAME
+    marker = updates_dir / INSTALL_PENDING_NAME
     target = _target_from_update_script(script)
     if target is None:
         return False
@@ -432,17 +482,32 @@ def recover_from_failed_update() -> bool:
     if target == here or not target.is_file():
         return False
     try:
+        # A newer exe was installed after this download (a manual upgrade);
+        # never put this older copy back over it.
+        if target.stat().st_mtime > here.stat().st_mtime:
+            script.unlink(missing_ok=True)
+            marker.unlink(missing_ok=True)
+            return False
         # A read-only copy (common after unzipping or a backup tool) is the
         # usual reason the helper could not replace it in the first place.
         target.chmod(target.stat().st_mode | stat.S_IWRITE)
     except OSError:
-        pass
+        _write_install_pending(marker, target)
+        return False
     try:
         shutil.copy2(here, target)
     except OSError:
+        _write_install_pending(marker, target)
         return False
+    # The copy worked, so the kept-behind helper has nothing left to do; it
+    # must not run again and re-copy this exe over a later upgrade.
+    for leftover in (script, marker):
+        try:
+            leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
-        with (here.parent / "apply-update.log").open("a", encoding="utf-8") as log:
+        with (updates_dir / UPDATE_LOG_NAME).open("a", encoding="utf-8") as log:
             log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} recovery: installed to {target}\n")
     except OSError:
         pass
@@ -654,9 +719,11 @@ __all__ = [
     "is_newer",
     "launch_updater",
     "pending_download",
+    "pending_install",
     "read_update_log",
     "recover_from_failed_update",
     "restarted_by_updater",
+    "running_from_update_folder",
     "schedule_app_exit",
     "update_log_path",
 ]

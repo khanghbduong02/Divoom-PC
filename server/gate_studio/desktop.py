@@ -6,9 +6,12 @@ unavailable the agent still runs as a plain local web app.
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Callable
+
+log = logging.getLogger(__name__)
 
 APP_NAME = "GateThemeStudio"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -117,11 +120,17 @@ def set_autostart(enabled: bool) -> bool:
                     winreg.DeleteValue(key, APP_NAME)
                 except FileNotFoundError:
                     pass
-    except OSError:
+    except OSError as exc:
+        log.warning("could not update the login entry: %s", exc)
         return autostart_enabled()
     if enabled:
         _enable_startup_approval()
-    return autostart_enabled()
+    result = autostart_enabled()
+    if enabled and not result:
+        # The write appeared to succeed but Windows does not report the entry.
+        # Say so instead of letting the checkbox and the registry disagree.
+        log.warning("the login entry was written but is not active: %s", autostart_command())
+    return result
 
 
 def tray_image(size: int = 64):

@@ -291,7 +291,11 @@ def main(argv: list[str] | None = None) -> None:
             # install; recovery moves the new file there on a later start.
             log.info("running from the updates folder; leaving the login entry alone")
         else:
-            desktop.set_autostart(config.settings.autostart)
+            registered = desktop.set_autostart(config.settings.autostart)
+            if config.settings.autostart and not registered:
+                log.warning("autostart is on in Settings but Windows would not keep the entry")
+            else:
+                log.info("autostart: %s", "on" if registered else "off")
 
     # An installed helper is started even when the app itself was launched at
     # login.  Only a normal windowed launch may show the one-time UAC prompt.

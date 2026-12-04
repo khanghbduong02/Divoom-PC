@@ -1,3 +1,3 @@
 """Gate Theme Studio — designer-first editor for Divoom Times Gate panels."""
 
-__version__ = "0.2.40"
+__version__ = "0.2.41"

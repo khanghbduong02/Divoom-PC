@@ -1118,7 +1118,13 @@ def _panels_showing_temperature(theme: Theme) -> set[int]:
 
 
 def _apply_autostart(state: AppState, enabled: bool) -> bool:
-    """Persist the choice and reconcile Windows' Run/StartupApproved state."""
+    """Persist the choice only after Windows actually accepts it.
+
+    Saving first meant the setting could read "on" forever while the Run entry
+    was missing, which is how a machine ends up never starting the app at login
+    and never checking for updates. If the write does not take, the saved value
+    stays as it was and the caller reports the failure.
+    """
     if enabled and running_from_update_folder(state.store.data_dir):
         # The login entry would point into the app-data folder, where the next
         # update deletes the file. The real install has to be replaced first.
@@ -1129,9 +1135,22 @@ def _apply_autostart(state: AppState, enabled: bool) -> bool:
                 "file first, then turn on Start with Windows."
             ),
         )
+    if not autostart_supported():
+        state.config.settings.autostart = enabled
+        state.save()
+        return False
+    applied = set_autostart(enabled)
+    if applied != enabled:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Windows did not keep the startup entry. Check that this account can "
+                "write its own Run key, or add the app to Startup in Windows Settings."
+            ),
+        )
     state.config.settings.autostart = enabled
     state.save()
-    return set_autostart(enabled)
+    return applied
 
 
 def _drop_temperature_layouts(state: AppState) -> None:

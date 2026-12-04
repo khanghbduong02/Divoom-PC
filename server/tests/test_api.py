@@ -1589,6 +1589,9 @@ def test_autostart_refuses_to_point_at_the_fallback_copy(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("gate_studio.api.running_from_update_folder", lambda data_dir: True)
+    # Never touch the real Run key: this suite runs on the developer's PC.
+    monkeypatch.setattr("gate_studio.api.autostart_supported", lambda: True)
+    monkeypatch.setattr("gate_studio.api.set_autostart", lambda enabled: enabled)
 
     refused = client.post("/api/system/autostart", json={"enabled": True})
     assert refused.status_code == 409
@@ -1596,6 +1599,21 @@ def test_autostart_refuses_to_point_at_the_fallback_copy(
 
     # Turning it off is always safe.
     assert client.post("/api/system/autostart", json={"enabled": False}).status_code == 200
+
+
+def test_autostart_is_not_saved_when_windows_refuses_it(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("gate_studio.api.autostart_supported", lambda: True)
+    monkeypatch.setattr("gate_studio.api.set_autostart", lambda enabled: False)
+    assert client.put("/api/config/settings", json={"autostart": False}).status_code == 200
+
+    refused = client.post("/api/system/autostart", json={"enabled": True})
+
+    assert refused.status_code == 409
+    assert "startup entry" in refused.json()["detail"]
+    # The saved setting must not claim something the registry does not have.
+    assert client.get("/api/config").json()["settings"]["autostart"] is False
 
 
 def test_a_second_update_request_is_rejected_while_one_runs(

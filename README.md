@@ -77,11 +77,11 @@ Studio from the tray icon, download the latest exe from the
 in place of the old file. Builds from v0.2.38 also offer **Settings → Updates → Save the
 exe instead**, list a downloaded update they could not install, and show the helper's
 last attempt (the same log is in
-`%APPDATA%\GateThemeStudio\updates\apply-update.log`). When the installed file still
-cannot be replaced, that build runs the downloaded copy for the session, says so in
-Settings, and retries the copy on the next start. Builds before v0.2.10 may stop after
-downloading instead of relaunching; for those, close the old app and run the downloaded
-exe once.
+`%APPDATA%\GateThemeStudio\updates\apply-update.log`). From v0.2.39, a build whose
+installed file still cannot be replaced runs the downloaded copy for the session, says
+so in Settings with the file to copy where, and retries the copy on the next start.
+Builds before v0.2.10 may stop after downloading instead of relaunching; for those,
+close the old app and run the downloaded exe once.
 
 **Use it from your phone:** Settings → *Allow LAN access (phones and other devices)*
 → restart the app → open the phone address it prints. The same LAN access lets the Gate

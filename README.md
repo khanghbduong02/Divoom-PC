@@ -114,10 +114,12 @@ when it is on (`0` off, `2` evaluation), and a blocked start is listed in Protec
 history and in the CodeIntegrity event log as event 3077.
 
 Nothing has to cost money if the app only runs on PCs you control — the first option
-below is free, and it is what this development PC uses. The two free signed routes, the
-Microsoft Store re-signing an MSIX and SignPath Foundation for OSI-licensed open source,
-cost work rather than money; note that SignPath needs a `LICENSE` file the repository does
-not have yet. [SIGNING.md](SIGNING.md#if-you-cannot-spend-anything) explains both.
+below is free, and it is what this development PC uses. The only free *signed* route is
+the Microsoft Store re-signing an MSIX, and it needs the app repackaged and its updater
+and autostart reworked. SignPath Foundation is free but may sign only your own binaries;
+this bundle loads upstream Pillow/psutil/pywin32 modules, so a SignPath signature on the
+outer exe would still be blocked by SAC. [SIGNING.md](SIGNING.md#if-you-cannot-spend-anything)
+explains both and what a Store build would have to change.
 
 Options:
 
@@ -130,9 +132,10 @@ Options:
   PyInstaller bundle extracts native modules such as `_imaging.pyd` (Pillow),
   `_psutil_windows.pyd`, and `win32api.pyd` at startup, and Smart App Control checks
   every loaded module. Every bundled `.exe`, `.dll`, and `.pyd` needs a valid signature
-  from a CA trusted by Windows — Microsoft Artifact Signing, Certum, SSL.com, or a free
-  open-source programme such as SignPath Foundation — or the app needs to ship as an MSIX
-  package signed by the Microsoft Store. This is also what starts the reputation that
+  from a CA trusted by Windows — Microsoft Artifact Signing, Certum or SSL.com — or the
+  app needs to ship as an MSIX package signed by the Microsoft Store. A free SignPath
+  Foundation certificate cannot sign the upstream modules, so it does not make this
+  one-file bundle SAC-ready. This is also what starts the reputation that
   eventually removes the SmartScreen prompt. **[SIGNING.md](SIGNING.md)** compares the
   routes, their prices and eligibility, the documents each one asks for, and the exact
   commands.

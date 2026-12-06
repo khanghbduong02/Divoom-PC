@@ -32,8 +32,11 @@ Two consequences matter here:
 ## If you cannot spend anything
 
 No certificate you can issue yourself satisfies SAC: it only trusts CAs in Microsoft's
-Trusted Root Program. Three routes cost nothing — SAC off, a Store-signed MSIX, and a
-free certificate through SignPath — and the right one depends on who runs the app.
+Trusted Root Program. Only one free route works today without repackaging the app —
+turning SAC off. A Store-signed MSIX is also free, but it is a packaging project with
+real blockers. SignPath Foundation's free certificate cannot make this bundle SAC-ready
+at all: its terms allow signing only your own binaries, and this bundle loads upstream
+modules. The three are compared below.
 
 **1. Turn Smart App Control off — free, immediate, that PC only.** Windows Security →
 App & browser control → Smart App Control → **Off**. There is no per-app allowlist, so
@@ -45,28 +48,28 @@ For a PC you own this is the whole answer, and it is what this development PC is
 now. The app's Settings panel says the same thing when it sees SAC on and an unsigned
 update.
 
-**2. Microsoft Store, MSIX — free account, free signing.** Partner Center no longer
-charges a registration fee for individual or company accounts, and the Store re-signs
-MSIX packages with a Microsoft certificate after certification, so the package carries a
-trusted-CA signature and users get no SmartScreen warning. Microsoft does not exempt the
-Store from the SAC signature rule in writing, so check a Store-signed package on a
-SAC-on PC before relying on it. What it costs is work, not money: the app has to be packaged
-as a full-trust MSIX (`runFullTrust` capability), submitted, and certified (typically 1–3
-business days per release). The sensor helper installs a kernel driver outside the
-package, which is the kind of thing Store policy reviews closely — check that before
-committing to this route. The app also needs adaptation: its updater replaces the exe
-next to `sys.executable`, and autostart writes `HKCU\…\Run`; inside an MSIX the install
-folder is read-only and startup is declared as a `startupTask`, so the updater and
-autostart have to be reworked as well.
+**2. Microsoft Store, MSIX — free account, free signing, needs repackaging.** Partner
+Center no longer charges a registration fee for individual or company accounts, and the
+Store re-signs MSIX packages with a Microsoft certificate after certification, so the
+package carries a trusted-CA signature and users get no SmartScreen warning. It is the
+only free signature that can cover the bundle's upstream modules, because they stay
+inside the signed package. What it costs is work: a full-trust MSIX (`runFullTrust`),
+submission, certification (typically 1–3 business days per release), and changes to the
+app — the install folder is read-only, the updater has to stop replacing the exe, and the
+`HKCU\…\Run` autostart has to become a `startupTask`. The sensor helper installs a kernel
+driver outside the package, which Store policy reviews closely. The concrete steps and
+blockers are in [Route E](#route-e--microsoft-store-msix-free-signed-route).
 
-**3. SignPath Foundation — free CA signature, for OSI-licensed open source.** The project
-has no `LICENSE` file yet, so add an OSI licence (MIT fits) and push it before applying.
-Their conditions and the CI requirement are in
-[Route D](#route-d--signpath-foundation-free-for-open-source-projects). Two catches for
-this app: the one-file bundle's inner `.exe`/`.dll`/`.pyd` must be signed *before*
-PyInstaller packs them, so signing has to run inside the CI build, and bundled third-party
-binaries that are not System Libraries may not qualify. Their service is free; the cost is
-the CI integration.
+**3. SignPath Foundation — free, but not for this bundle.** SignPath's terms allow a
+project to sign only binaries built from its own source; upstream open-source components
+may be included unsigned in a signed package, but must not be signed with the Foundation
+certificate. This one-file bundle loads upstream images — Pillow's `_imaging.pyd`,
+psutil's `_psutil_windows.pyd`, pywin32's `win32api.pyd`, and others — from a temporary
+folder at startup. SignPath can sign `GateThemeStudio.exe`; it cannot sign those images,
+and doing so anyway would breach the terms. Since SAC checks every loaded image, the
+signed outer exe is not enough. This route would only work for a build whose entire
+native payload is your own code plus Microsoft system libraries, which this app is not.
+See [Route D](#route-d--signpath-foundation-free-but-not-applicable-to-this-bundle).
 
 What is **not** free: Certum Open Source (€49+), Certum Standard (€209+), SSL.com OV
 ($129+), Azure Artifact Signing ($9.99/month). A self-signed certificate is free and does
@@ -79,8 +82,8 @@ the realistic routes for one developer:
 
 | Route | Price | Who can get it | How signing works | Works with this repo |
 | --- | --- | --- | --- | --- |
-| **Microsoft Store (MSIX)** | **free** (no account fee; Store signs) | anyone worldwide | Store re-signs the package | needs MSIX packaging |
-| **SignPath Foundation** | **free** for OSI-licensed OSS | public open-source projects | their service, from CI | not yet — signing must run inside CI |
+| **Microsoft Store (MSIX)** | **free** (no account fee; Store signs) | anyone worldwide | Store re-signs the package | needs MSIX repackaging and app changes; unproven under SAC |
+| **SignPath Foundation** | **free** for OSI-licensed OSS | public open-source projects | their service, from CI | **no** — may sign only your own binaries; the bundle's Pillow/psutil/pywin32 images are upstream, so SAC still blocks them |
 | **Certum Open Source in the Cloud** | from **€49/yr** (€69 with card and reader) | individuals, public OSS project, non-commercial use only | SimplySign cloud, no card or USB token | yes |
 | **Certum Standard Code Signing in the Cloud** | from **€209/yr** | anyone, individual or company | SimplySign cloud | yes |
 | **SSL.com OV Code Signing** | **$129/yr** plus a key option (eSigner from $15/mo, or a YubiKey) | anyone, worldwide | eSigner cloud or token | yes — cert lands in CurrentUser\My |
@@ -94,9 +97,11 @@ box. Prices are the shops' December 2026 figures; check at purchase.
 
 ### This repository has no LICENSE yet
 
-Certum's Open Source certificate and SignPath both require an OSI-approved licence and a
-public project that shows you as its maintainer. Add a `LICENSE` (MIT fits this project)
-and push before applying — it is one of the documents Certum asks for.
+Certum's Open Source certificate requires an OSI-approved licence and a public project
+that shows you as its maintainer. An MIT `LICENSE` is the usual choice and is one of the
+documents Certum asks for. SignPath also requires one, but it is not a route to SAC for
+this bundle (Route D). Add the licence if you pursue Certum or a future build that
+SignPath can sign; the repository stays all-rights-reserved until then.
 
 ## Route A — Certum Open Source (cheapest paid path)
 
@@ -182,19 +187,58 @@ UK, Australia, New Zealand, Japan, South Korea, Singapore, Switzerland, Norway o
    signs the staged inner files through `trusted-signing-cli` before PyInstaller packs
    them, and the outer exe afterwards.
 
-## Route D — SignPath Foundation (free for open-source projects)
+## Route D — SignPath Foundation (free, but not applicable to this bundle)
 
-Apply at `signpath.org`. The project needs an OSI-approved licence with no commercial
-dual-licensing, no proprietary components, a public and actively maintained repository,
-and a released build. They also ask for a code-signing policy on the project page with
-their exact line — *Free code signing provided by SignPath.io, certificate by SignPath
-Foundation* — a privacy policy, MFA for everyone on the team, builds on GitHub-hosted
-runners they can trace back to the source, and manual approval for every release. The
-certificate names **SignPath Foundation** as the publisher, not you.
+**This is not a route to a SAC-ready Gate Theme Studio.** SignPath Foundation's terms
+allow signing only binaries built from the project's own source. Upstream open-source
+components may be included unsigned in a signed package, but they may not be signed with
+the Foundation certificate. This one-file bundle loads Pillow, psutil, pywin32 and other
+upstream `.pyd`/`.dll` files from `%TEMP%` at startup; signing them would breach the
+terms, and leaving them unsigned means SAC blocks them on load. Signing only
+`GateThemeStudio.exe` therefore does not produce a runnable app on a SAC-on PC.
 
-Signing runs in their pipeline from a GitHub Action, so the Windows build has to run in CI
-and sign the native files *before* PyInstaller packs them; the marker and release assets
-then come out of CI rather than a local build.
+The route becomes usable only if the app stops bundling upstream native code — a build
+whose native payload is your own code plus Microsoft system libraries. That is a rewrite
+of the image, sensor and Windows layers, not a build-flag change.
+
+If you still want the Foundation certificate for the parts it may sign, the rest of its
+conditions are: an OSI-approved licence with no commercial dual-licensing, no proprietary
+components, a public and actively maintained repository, a released build, a code-signing
+policy on the project page with the exact line *Free code signing provided by SignPath.io,
+certificate by SignPath Foundation*, a privacy policy, MFA for everyone on the team,
+builds on GitHub-hosted runners traceable to the source, manual approval for every
+release, and enforced product metadata in the artifact configuration. The certificate
+names **SignPath Foundation** as the publisher, not you. Signing runs from a GitHub
+Action in CI; it is not a local certificate you can point `signed_build.py` at.
+
+## Route E — Microsoft Store MSIX (free signed route)
+
+The Store re-signs MSIX packages with a Microsoft certificate after certification, and
+the developer account is free through `storedeveloper.microsoft.com` (Individual:
+government ID and a selfie; Company: business documents). This is the only free
+signature that can cover the bundle's upstream modules, because they stay inside the
+signed package. It is not a drop-in: the current one-file exe extracts to `%TEMP%`,
+outside the package, and updates itself.
+
+What a Store build has to change:
+
+1. **Package as MSIX with `runFullTrust`.** Use the MSIX Packaging Tool, or a hand-written
+   `AppxManifest.xml` plus `MakeAppx.exe` from the Windows SDK. Ship an unpacked
+   PyInstaller `--onedir` layout inside the package, not one-file: files extracted to
+   `%TEMP%` at run time are not covered by the package signature.
+2. **Disable the self-updater.** A packaged install folder is read-only and the Store
+   delivers updates. Detect package identity (`GetCurrentPackageFullName`) and skip the
+   GitHub update check when packaged.
+3. **Replace the Run-key autostart with a `windows.startupTask`** declared in the
+   manifest, and skip the `HKCU\…\Run` write when packaged.
+4. **Resolve the sensor helper.** The app installs or downloads LibreHardwareMonitor and
+   its kernel driver outside the package. Store policy reviews driver installation
+   closely: either ship the driver as a properly signed driver package declared in the
+   manifest (check with Store support first), or ship the Store build without the
+   hardware sensor features.
+5. **Submit and certify** in Partner Center, then install from the Store on a SAC-on PC
+   and test. Whether SAC accepts a full-trust MSIX whose contents are not individually
+   Authenticode-signed is not documented; that test is the go/no-go.
 
 ## What the signed build produces
 

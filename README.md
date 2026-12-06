@@ -114,12 +114,14 @@ when it is on (`0` off, `2` evaluation), and a blocked start is listed in Protec
 history and in the CodeIntegrity event log as event 3077.
 
 Nothing has to cost money if the app only runs on PCs you control — the first option
-below is free, and it is what this development PC uses. The only free *signed* route is
-the Microsoft Store re-signing an MSIX, and it needs the app repackaged and its updater
-and autostart reworked. SignPath Foundation is free but may sign only your own binaries;
-this bundle loads upstream Pillow/psutil/pywin32 modules, so a SignPath signature on the
-outer exe would still be blocked by SAC. [SIGNING.md](SIGNING.md#if-you-cannot-spend-anything)
-explains both and what a Store build would have to change.
+below is free, and it is what this development PC uses. The only free route that can
+cover the whole bundle is the Microsoft Store re-signing an MSIX, and it needs the app
+repackaged and its updater and autostart reworked. SignPath Foundation is free but may
+sign only your own binaries, and only once the exe carries the product metadata it
+enforces (this build sets none); it cannot sign the upstream Pillow/psutil/pywin32
+modules, so even a signed outer exe would still be blocked by SAC.
+[SIGNING.md](SIGNING.md#if-you-cannot-spend-anything) explains both and what a Store
+build would have to change.
 
 Options:
 

@@ -65,9 +65,10 @@ project to sign only binaries built from its own source; upstream open-source co
 may be included unsigned in a signed package, but must not be signed with the Foundation
 certificate. This one-file bundle loads upstream images — Pillow's `_imaging.pyd`,
 psutil's `_psutil_windows.pyd`, pywin32's `win32api.pyd`, and others — from a temporary
-folder at startup. SignPath can sign `GateThemeStudio.exe`; it cannot sign those images,
-and doing so anyway would breach the terms. Since SAC checks every loaded image, the
-signed outer exe is not enough. This route would only work for a build whose entire
+folder at startup. SignPath could sign `GateThemeStudio.exe`, once the build gives it the
+product-name and product-version metadata SignPath enforces — this build sets none — but
+it cannot sign those images, and doing so anyway would breach the terms. Since SAC checks
+every loaded image, the signed outer exe is not enough. This route would only work for a build whose entire
 native payload is your own code plus Microsoft system libraries, which this app is not.
 See [Route D](#route-d--signpath-foundation-free-but-not-applicable-to-this-bundle).
 
@@ -239,6 +240,14 @@ What a Store build has to change:
 5. **Submit and certify** in Partner Center, then install from the Store on a SAC-on PC
    and test. Whether SAC accepts a full-trust MSIX whose contents are not individually
    Authenticode-signed is not documented; that test is the go/no-go.
+
+What it costs: the free account is about half an hour plus identity verification. The
+packaging and app changes are a few days of work, the driver decision can take longer,
+and each release then waits 1–3 business days for certification. The go/no-go is the
+SAC test in step 5. If a full-trust MSIX is not accepted with its contents unsigned
+inside the package, the Store route does not solve SAC either, and SAC off remains the
+only zero-cost answer. Recommendation: stay on the unsigned release unless the blue
+SmartScreen prompt or Store distribution matters to you.
 
 ## What the signed build produces
 

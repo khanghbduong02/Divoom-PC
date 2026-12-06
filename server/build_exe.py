@@ -10,6 +10,7 @@ system tray.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -36,6 +37,19 @@ HIDDEN_IMPORTS = [
     "uvicorn.lifespan.on",
     "pystray._win32",
 ]
+
+
+def write_checksum(exe: Path) -> Path:
+    """Write the publisher-style .sha256 sidecar next to a built exe."""
+    digest = hashlib.sha256()
+    with exe.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    sidecar = exe.with_name(exe.name + ".sha256")
+    # Write bytes so Windows does not turn the line ending into CRLF;
+    # sha256sum reads the sidecar literally.
+    sidecar.write_bytes(f"{digest.hexdigest()} *dist/{exe.name}\n".encode("utf-8"))
+    return sidecar
 
 
 def make_icon(path: Path) -> Path | None:
@@ -105,7 +119,9 @@ def main() -> int:
     produced = DIST / ("GateThemeStudio.exe" if os.name == "nt" else "GateThemeStudio")
     if produced.exists():
         size_mb = produced.stat().st_size / (1024 * 1024)
+        sidecar = write_checksum(produced)
         print(f"Done: {produced} ({size_mb:.1f} MB)")
+        print(f"Checksum: {sidecar}")
     spec = ROOT / "GateThemeStudio.spec"
     if spec.exists():
         spec.unlink()

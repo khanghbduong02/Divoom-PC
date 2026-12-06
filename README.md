@@ -83,10 +83,9 @@ so in Settings with the file to copy where, and retries the copy on the next sta
 Builds before v0.2.10 may stop after downloading instead of relaunching; for those,
 close the old app and run the downloaded exe once.
 
-**Use it from your phone:** Settings → *Allow LAN access (phones and other devices)*
-→ restart the app → open the phone address it prints. The same LAN access lets the Gate
-fetch native sensor backgrounds. The link contains a key, so treat it like a password.
-Only do this on a network you trust.
+**Use it from your phone:** the app listens on your LAN and prints the phone address at
+startup; open that address. The same listener lets the Gate fetch the hosted chart plate.
+The link contains a key, so treat it like a password. Only do this on a network you trust.
 
 **Where your designs live:** `%APPDATA%\GateThemeStudio` (the exact path is shown in
 Settings). Back up that folder to keep your themes; delete it to start clean.
@@ -99,12 +98,78 @@ else uses it.
 
 ### Smart App Control
 
-Windows 11's Smart App Control only runs apps it considers reputable, and an unsigned
-exe built on your own PC has no reputation. If double-clicking shows a block with no
-*Run anyway* option, either run from source (below) or turn Smart App Control off in
-Windows Security → App & browser control. Be aware that Windows does not allow turning
-it back on without reinstalling Windows, so decide deliberately. For handing the app to
-other people, code-sign the exe; that is also what removes the SmartScreen prompt.
+Windows 11's Smart App Control (Windows Security → App & browser control) only runs
+software it can identify as safe. Releases are not code-signed yet, so when Smart App
+Control is **On** it blocks every new build: Microsoft's cloud has no reputation
+for that file and there is no trusted signature to fall back on. A program that ran before
+Smart App Control was turned on can keep running, which is why an older copy can still work
+while its update cannot start. There is no per-app exclusion list, and a self-signed
+certificate does not satisfy it.
+
+To check, open Windows Security → App & browser control → Smart App Control. `On` means
+new unsigned builds are blocked; `Evaluation` blocks nothing yet; `Off` does not block.
+The registry value
+`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState` is `1`
+when it is on (`0` off, `2` evaluation), and a blocked start is listed in Protection
+history and in the CodeIntegrity event log as event 3077.
+
+Nothing has to cost money if the app only runs on PCs you control — the first option
+below is free, and it is what this development PC uses. The two free signed routes, the
+Microsoft Store re-signing an MSIX and SignPath Foundation for OSI-licensed open source,
+cost work rather than money; note that SignPath needs a `LICENSE` file the repository does
+not have yet. [SIGNING.md](SIGNING.md#if-you-cannot-spend-anything) explains both.
+
+Options:
+
+- **Turn Smart App Control off** on that PC. This is the only immediate fix if you
+  cannot supply a certificate, and it needs no certificate: while it is Off, unsigned
+  builds start normally. Recent Windows 11 can turn it back on from the same Settings
+  page without reinstalling, and a reset or a reinstall returns the machine to its
+  default (On), so check the switch after either.
+- **Ship a fully signed build.** Signing only `GateThemeStudio.exe` is not enough: this
+  PyInstaller bundle extracts native modules such as `_imaging.pyd` (Pillow),
+  `_psutil_windows.pyd`, and `win32api.pyd` at startup, and Smart App Control checks
+  every loaded module. Every bundled `.exe`, `.dll`, and `.pyd` needs a valid signature
+  from a CA trusted by Windows — Microsoft Artifact Signing, Certum, SSL.com, or a free
+  open-source programme such as SignPath Foundation — or the app needs to ship as an MSIX
+  package signed by the Microsoft Store. This is also what starts the reputation that
+  eventually removes the SmartScreen prompt. **[SIGNING.md](SIGNING.md)** compares the
+  routes, their prices and eligibility, the documents each one asks for, and the exact
+  commands.
+
+  The build folder has a path for this: `build/signed_build.py` signs every
+  bundled `.exe`/`.dll`/`.pyd` that Windows does not already trust (Microsoft and
+  Python files with a valid signature keep it), signs the outer exe, timestamps every
+  new signature, verifies the result, and writes
+  `GateThemeStudio.exe.sac-ready.json`. The marker is bound to the release: the
+  updater accepts it only when its SHA matches the release asset's GitHub digest (or
+  its published checksum), its version matches the tag, and it records at least one
+  signed native file. A one-file exe cannot have its inner files signed after it is
+  packed, which is why the order matters. `upx` is disabled so
+  compression cannot invalidate a signature. The pipeline below covers the portable
+  exe; the Store/MSIX alternative needs separate packaging.
+
+  For a SAC-ready build, a CA-trusted code-signing certificate is required. Put it in
+  `CurrentUser\My` and set
+  `SIGN_CERT_SHA1` to its thumbprint, or point `SIGN_PFX_PATH` at a PFX with its private
+  key and set `SIGN_PFX_PASSWORD`. Then set `SIGN_CERT_PUBLIC=1` and run
+  `python build/signed_build.py`. A self-signed certificate only works for testing
+  (`SIGN_ALLOW_SELF_SIGNED=1`); that build writes `signed-test.json` and cannot be
+  published as SAC-ready. See [Signed Windows builds](#signed-windows-builds-smart-app-control).
+- **Run from source** only where the installed Python and native modules are already
+  allowed; the packaged app is the supported path.
+
+The updater reads the Smart App Control state before replacing the installed exe. When
+it is on, 0.2.42 and later require the `sac-ready.json` release asset; without it, or
+without a valid outer signature, the update stops with an explanation and leaves the
+working copy in place. Older updaters do not know the marker, but they can install a
+fully signed release directly because Windows trusts the new exe. If an older build
+already replaced itself and the app no longer starts, turn Smart App Control off, then
+run the app (or rename `GateThemeStudio.exe.old` back to `GateThemeStudio.exe`) and
+update again. One transition case is safe but manual: a fallback downloaded by an
+older build has no sidecar marker, so 0.2.42 recovery under Smart App Control refuses
+to copy it even when it is fully signed. It keeps running from the updates folder;
+copy it into place yourself after checking its signature in file properties.
 
 ---
 
@@ -128,6 +193,62 @@ cd ui && npm install && npm run build && cd ..
 
 The UI build lands in `server/gate_studio/static/` (gitignored) and is served by the
 agent. Rebuild it after any UI change.
+
+### Signed Windows builds (Smart App Control)
+
+How to obtain a certificate — routes, prices, required documents, and what Smart App
+Control will and will not accept — is in **[SIGNING.md](SIGNING.md)**. This section is the
+build mechanics.
+
+The signed build needs Windows PowerShell, PyInstaller, the built UI bundle, and a
+code-signing certificate from a CA in Microsoft's Trusted Root Program. Keep the
+certificate's private key private; the password is read from the environment and is
+never written by the build.
+
+Certificate already in `CurrentUser\My`:
+
+```powershell
+$env:SIGN_CERT_SHA1 = "<thumbprint>"
+$env:SIGN_CERT_PUBLIC = "1"
+python build/signed_build.py
+python build/publish_release.py
+```
+
+PFX file instead:
+
+```powershell
+$env:SIGN_PFX_PATH = "C:\keys\codesign.pfx"
+$env:SIGN_PFX_PASSWORD = "<password>"
+$env:SIGN_CERT_PUBLIC = "1"
+python build/signed_build.py
+python build/publish_release.py
+```
+
+`SIGN_CERT_PUBLIC=1` is an explicit statement that the certificate chains to a CA in
+Microsoft's Trusted Root Program; the build cannot check that membership offline. With
+it set, every signature this build creates must be `Valid`, timestamped, and not
+self-signed; already-trusted files keep their existing signature. The build fails if any
+check fails, and writes the marker only after they all pass. If the default timestamp
+server is unreachable, set `SIGN_TIMESTAMP_URL` to another RFC 3161 server.
+
+For a pipeline test with a temporary self-signed certificate, set
+`SIGN_ALLOW_SELF_SIGNED=1` instead. The build produces a signed exe and
+`GateThemeStudio.exe.signed-test.json`, never a `sac-ready.json`, and the publisher still
+refuses it. Remove the test certificate afterwards.
+
+After any build, `.\build\sac-status.ps1` prints this PC's Smart App Control state, the
+exe's signature status, issuer, expiry and timestamp, and whether its `sac-ready.json`
+marker is present and matches the file's hash.
+
+`build/publish_release.py` refuses to publish without a matching `sac-ready.json` and
+uploads it as the `sac-ready.json` release asset. To publish the unsigned build on
+purpose — the free route, where every user turns Smart App Control off — run
+`python build/publish_release.py --unsigned`. It uploads the exe and checksum with no
+marker, and such a release will not update on a PC where Smart App Control is on.
+`ALLOW_UNSIGNED_RELEASE=1` does the same for one command.
+
+The current `server/dist/GateThemeStudio.exe` is unsigned: the gate refuses it unless you
+pass `--unsigned`, and a SAC-ready build needs a CA-trusted certificate.
 
 ### Run
 
@@ -153,7 +274,7 @@ Flags:
 | Flag | Effect |
 | --- | --- |
 | `--port 8765` | HTTP port |
-| `--lan` | also bind `0.0.0.0` so phones can connect (or use the Settings toggle) |
+| `--lan` | also bind `0.0.0.0` so phones can connect |
 | `--silent` | no browser window (what Windows autostart uses) |
 | `--no-browser` | print the URL but do not open a browser |
 | `--no-tray` | run headless (for servers, CI, debugging) |
@@ -248,43 +369,63 @@ fresh machine shows a SmartScreen prompt.
   stretch, dim), accent colour, **Theme for this panel only**, **Save panel** /
   **Saved panel designs**, **Pause updates for this screen**, **Remove all layers from
   this panel**. Per layer: metric, widget (big number, bar, gauge dial or line graph), position, size, colour,
-  text sizing, decimals, unit, gauge min/max, alignment. Animated GIFs loop through
-  the native item-list path (up to 40 frames), so they do not re-upload a JPEG every
-  frame. Video is not accepted directly; convert a short clip to GIF first. GIFs need
-  the PC running because the Gate fetches the loop over your LAN.
+  text sizing, decimals, unit, gauge min/max, alignment. In native mode a GIF
+  background is baked as its first frame: an animated plate plus native text is the
+  combination that leaves the Gate on Loading. Video is not accepted directly; convert
+  a short clip to GIF first. The PC must stay on because the Gate fetches the plate
+  over your LAN.
 - **Toolbar** — choose a built-in or saved theme and press **Apply**; **Save theme** keeps
   the current five-panel draft for reuse; **Send all** forces an immediate update of the
   edited panels and skips empty ones; **Help** has the end-user guide; **Settings** controls
-  updates, Divoom-app hand-off, autostart, network access and whether temperatures read
+  updates, Divoom-app hand-off, autostart and whether temperatures read
   **°C or °F** (all panels); **Troubleshooting** shows the last device reply verbatim.
 
 Edits autosave to `config.json` as a draft; the display keeps the last applied design.
-The update loop updates that applied design on the configured interval (default 2 s) so
-sensor values stay live, pushes each native panel's text items, re-installs a panel's
-artwork when its bars, gauge rings or graph lines move, and retries after the display
-reboots. While artwork refreshes are on, every native panel's artwork is also re-installed
-every ten minutes as a safety net, so a display that rebooted without ever reporting an
-error cannot stay blank or lose its background. Draft changes reach the display only
-through **Apply** (one panel) or **Send all**.
+The update loop keeps that applied design live, so sensor values follow the PC. Draft
+changes reach the display only through **Apply** (one panel) or **Send all**.
 
-With **Native sensor updates** on, temperatures, percentages, clocks and dates are sent as
-device text items every push; a gauge's value is an item too, drawn on top of its baked ring.
-Bar fills, gauge rings and line graphs are part of the hosted background, so they redraw on
-the interval set in Settings (one minute by default; **Only when I press Apply** stops
-scheduled redraws, so those shapes hold their last form while temperatures, percentages,
-clocks and dates stay live, though starting the app, a reconnect, a resumed panel or a
-settings change still redraws once), and always on **Apply** / **Send all**.
-Identical artwork is skipped, so only a panel whose artwork changed reloads: the Gate shows
-its Loading screen while it fetches that new image, which is why the interval is adjustable.
-A single dropped device request no longer rebuilds the panels either; only several failures
-in a row do.
-Temperatures keep a real **°C** or **°F**: the degree and unit are drawn into the panel's
-picture, using the editor's own font, while the number is a live item that updates with
-every reading. Changing the unit in Settings redraws the temperature panels once so their
-new suffix can be fetched; other panels are not reloaded. The Gate draws live numbers with
-its own font, so their digit shapes can differ slightly from the editor.
-Turn native updates off for pixel-identical full frames, at the cost of a brief panel
-reload on each update.
+By default (**Settings → Live charts → Smooth**) every live panel is sent as one
+whole-frame picture: the editor's own rendering of that panel — labels, gauge rings, bar
+fills, the graph's line and fill, the numbers themselves — encoded as JPEG and pushed
+inline with `Draw/SendHttpGif` (`PicNum: 1`). A single frame paints in place: the Gate
+downloads nothing, shows no Loading screen and starts no animation, so the panel looks
+exactly like the preview. Frames go out every three seconds by default (2 s to 1 minute in
+Settings; `MIN_SMOOTH_REFRESH` is the 2 s floor and `SMOOTH_SECONDS` the 3 s default) and a
+panel whose pixels have not changed is skipped. **Apply** renders a change at once.
+
+**Settings → Live charts → Text marks** installs one plate carrying only the charts'
+tracks — labels, a gauge's ring, a bar's outline, a graph's track and a temperature's
+degree unit — and moves every number, temperature, clock and chart mark as native text
+items with `NewFlag: 0`, so nothing reloads and the panel never shows Loading. It costs no
+bandwidth, but the device font has no solid block (all 318 catalogue faces are glyphs), so
+a chart drawn from cells always reads as characters: a gauge marker on its ring, a bar's
+fill, and the graph as nine rows of solid cells — one text item per row, a ten-by-nine grid
+filled from the series down to the baseline. The item list is capped at nine rows per chart
+because the Gate stops answering and reboots once a panel's list passes about thirty entries
+(an earlier build sent 33 and 39 and it did); the stats panel's 18 rows, values, gauge
+markers and throwaway first item come to 27.
+
+**Settings → Live charts → Classic picture** bakes the editor's exact line, sweep and fill
+into the plate and reloads that picture on the interval picked in Settings (15 s, 30 s, 1,
+2 or 5 minutes; `CHART_PLATE_SECONDS` is the 60 s default). Each reload shows the Gate's
+Loading screen for a moment, which is why it is not the default: 15 s keeps the line closest
+to the readings at four short Loading screens a minute. An animated plate plus native text
+is the combination that makes the Gate sit on Loading, so the plate is always still. The
+first install and each Apply can show Loading once while the Gate downloads the plate in
+the text and classic styles. The old whole-panel GIF path (`Device/PlayGif`) replaced the
+picture on every push and is not used. If the Gate cannot fetch the plate, its device reply
+is shown in Troubleshooting and the Gate may sit on Loading until it can reach this PC; the
+app keeps its native layout rather than pushing frames, so the readings stay live without a
+repaint. In the text style the plate is never redrawn on a timer, so it is installed on
+Apply and re-installed only when the Gate fetches it again (after a reboot) or when a paused
+panel is resumed; that is what keeps Loading away. `/api/diagnostics` reports
+`native.marks`, `native.fetches`, `native.last_fetch` and `native.awaiting_fetch`, so a
+successful item-list reply is not mistaken for a plate the Gate actually loaded. Nothing in
+the local API returns the current pixels — `Device/GetScreenSnapshot` answers like an
+unknown command on this firmware and no path on port 9000 serves a preview — so to see what
+a panel really looks like, photograph the Gate or screenshot the Divoom app.
+Temperatures keep a real **°C** or **°F**: the degree and unit are part of the plate.
+Changing the unit in Settings reinstalls only the temperature panels once.
 
 When the app or the Gate restarts, **Settings → Restore my panels after the Gate
 restarts** clears screens the Divoom app changed while the PC was off and re-installs
@@ -339,15 +480,20 @@ explains the missing reading with a download link. NVIDIA GPU readings come from
 need no helper; AMD and Intel GPU readings use the same LibreHardwareMonitor helper.
 
 Temperatures are stored in Celsius and drawn in the unit chosen in Settings. A line
-graph follows one metric over the selected window (5 min–3 h), keeps gaps where a
-reading was unavailable, and marks the newest sample.
+graph follows one metric over the selected window (5 min–3 h) and marks the newest
+sample; the rendering keeps a gap where a reading was unavailable. On the Gate the smooth frame carries exactly this rendering, so the line, its fill and
+its gaps are the editor's own. In **Text marks** the graph becomes a ten-by-nine filled
+area over the plate's track — each item one row of solid cells, filled from the series down
+to the baseline — so it reads as a chart but not as a smooth line, and a long outage leaves
+a column-wide hole all the way down. In **Classic picture** the plate is that same
+rendering, redrawn on the interval picked in Settings (1 minute by default), so the line
+and its gaps match the editor exactly.
 
 ## Phone access
 
-Settings → *Allow LAN access (phones and other devices)* (or `--lan`), then restart.
-The agent binds `0.0.0.0` and prints `http://<pc-ip>:8765/?token=...`. The token guards
-the API, media and the preview socket; the static page itself is public. Native sensor
-updates use the same access so the Gate can fetch the static panel background.
+The agent listens on `0.0.0.0` by default and prints `http://<pc-ip>:8765/?token=...`.
+The token guards the API, media and the preview socket; the static page itself is public.
+The Gate uses the same listener to fetch the hosted chart plate.
 
 ## Data
 
@@ -370,13 +516,20 @@ Browser UI (React)  ──HTTP/WS──▶  Agent (FastAPI)  ──HTTP──▶
                               update loop (2 s)
 ```
 
-- **Rendering is server-side**: every pixel is drawn with Pillow. With **Native sensor
-  updates** on (the default) each panel's static artwork is hosted as a GIF the Gate
-  fetches over your LAN once per picture change, and the live temperatures, percentages,
-  gauge values, clocks and dates travel as text items; the picture
-  is only re-sent when its baked pixels change. With native updates off, whole panels are
-  encoded as JPEG frames and pushed with `Draw/SendHttpGif`. Either way, what you design
-  is exactly what it shows.
+- **Rendering is server-side**: every pixel is drawn with Pillow. By default each live
+  panel is pushed as one whole-panel frame — that rendering, JPEG, inline base64 — through
+  `Draw/SendHttpGif` with `PicNum: 1` and a fresh `PicID`, every few seconds; the Gate
+  paints a single frame in place with no download and no Loading screen. The two other
+  styles install a still plate as a GIF the Gate fetches: in **Text marks** the plate
+  carries only the charts' tracks and every number, temperature, clock and chart mark
+  travels as a native text item (`Draw/SendHttpItemList`, `NewFlag: 0`), which costs no
+  bandwidth but reads as characters because the device font has no solid block; in
+  **Classic picture** the plate carries the editor's own shapes and is reloaded on the
+  interval picked in Settings (15 s to 5 minutes), showing Loading each time. An animated
+  plate plus native text is the unsupported combination that can leave the panel on
+  Loading. If the Gate cannot fetch the plate, the failure is reported and the Gate may sit
+  on Loading until it can reach this PC. The diagnostics endpoint reports the native fetch
+  count and any panel still awaiting one.
 - **Two hardware revisions**: `POST http://<ip>/post` (HW 400) or
   `POST http://<ip>:9000/divoom_api` (HW 402). The wizard probes both.
 - **LocalToken** is injected into every request body when set.
@@ -384,16 +537,32 @@ Browser UI (React)  ──HTTP/WS──▶  Agent (FastAPI)  ──HTTP──▶
   again after 80 successful frame uploads. The device starts showing "Loading" again
   after roughly 100 uploads in one sequence; 80 stays safely below that without the old
   32-frame reset, which made the loading screen flash far too often.
-- **Unchanged artwork is skipped.** A panel is re-sent only when its baked pixels changed
-  (or on Apply, a device error, a config change or the ten-minute safety re-install), and
-  its text items update every push without reloading the picture. The artwork interval in
-  Settings decides how often gauge rings, bar fills and graph lines are re-rendered.
+- **Frames are single pictures, painted in place.** `Draw/SendHttpGif` with `PicNum: 1`,
+  the JPEG inline as base64, and a `PicID` that is reset with `Draw/ResetHttpGifId` and
+  then counted 1, 2, 3…: one frame, no animation and no fetch, so the panel keeps showing
+  its reading while the new frame paints. `Draw/ClearHttpText` goes out before the first
+  frame of a panel (and again every five minutes) so no leftover item list draws over it.
+- **In the text and classic styles the plate is one still GIF**, installed on Apply. It is
+  built from the current readings, served from `/media/` and installed with
+  `Draw/SendHttpItemList` (`NewFlag: 1`, `BackgroudGif`). In **Text marks** the plate
+  carries only the charts' tracks, the item list carries the values and the marks, and
+  `NewFlag: 0` updates those without touching the background. In **Classic picture** the
+  shapes are pixels in the plate, so it is redrawn on the interval picked in Settings
+  (`CHART_PLATE_SECONDS` is the 60 s default) and each redraw makes the Gate fetch a new
+  picture. The old `Device/PlayGif` per-push path is not used: each new picture reload
+  showed Loading. An animated plate plus native text is also not used: that combination
+  can leave the panel on Loading.
+- **Artwork is sent only when it changes**: a plate is installed on Apply, on the first
+  install, and when its slow redraw is due, not on every sensor update; identical plates
+  are skipped. A classic chart plate waits for a few real samples first, so a blank graph
+  is not installed and then replaced. If the Gate fetches the installed plate again
+  later, as after a reboot, that is treated as a possible lost item layout: the panel is
+  re-installed once, with a backoff that doubles after each recovery.
 - **Panel addressing**: frames carry a length-5 `LcdArray` mask; single-panel commands
   use `LcdIndex`.
-- **Always-on loop**: a background thread reads fresh sensor values, pushes each native
-  panel's text items, and re-installs a panel's artwork only when its baked pixels changed
-  (or its ten-minute safety timer expired). A device error never kills it; it backs off
-  and retries.
+- **Always-on loop**: a background thread reads fresh sensor values, updates native text
+  items and retries after a device error; it backs off rather than dying. It only rebuilds
+  a plate when explicitly due.
 - **Offline signal**: Windows' shutdown, sleep and sign-out notifications (plus a tray or
   headless quit) make the agent send one last offline update per panel, with every metric
   at `--` or zero, and hold the push loop long enough that a final live reading cannot
@@ -401,6 +570,8 @@ Browser UI (React)  ──HTTP/WS──▶  Agent (FastAPI)  ──HTTP──▶
   waiting cannot undo the offline frame. A redrawn frame goes first; its numbers are also
   sent as text items afterwards, so a device that keeps its item layer cannot draw the old
   readings over the offline picture. The next live push installs the native artwork again.
+  A panel with charts needs this full repaint, so the final offline update can show Loading
+  once; a text-only panel is blanked without reloading its picture.
 - **Single instance**: launching the exe again detects the running agent and just opens
   the editor instead of starting a second copy.
 - **Autostart** is a per-user `Run` entry, so no admin rights are involved.
@@ -446,7 +617,7 @@ Whatever the device replied is shown verbatim in the wizard and in **Troubleshoo
 ## Not in this milestone
 
 - Direct video backgrounds (convert video to GIF first), panorama across five panels,
-  sparkline and ring gauges, thermometer, undo/redo, per-panel copy (M3)
+  thermometer, undo/redo, per-panel copy (M3)
 - Theme export/import UI, "hand back to Divoom face" (M4 remainder)
 - Divoom account import of gallery backgrounds, multiple devices, Docker image (M5)
 

@@ -143,14 +143,14 @@ export interface ExternalWatchStatus {
 export interface Settings {
   refresh_interval: number;
   push_interval: number;
-  allow_lan: boolean;
   auto_push: boolean;
-  native_stats: boolean;
   restore_on_start: boolean;
   external_watch: boolean;
   external_check_interval: number;
   autostart: boolean;
   temperature_unit: "c" | "f";
+  smooth_live: boolean;
+  live_marks: boolean;
   artwork_refresh: number;
 }
 
@@ -177,7 +177,15 @@ export interface UpdateInfo {
   download_size: number | null;
   notes: string | null;
   tag: string | null;
+  sac_ready: boolean;
 }
+
+export type SmartAppControlState =
+  | "off"
+  | "on"
+  | "evaluation"
+  | "unknown"
+  | "unavailable";
 
 export interface UpdateStatus {
   log: string[];
@@ -185,6 +193,7 @@ export interface UpdateStatus {
   pending: { version: string; path: string; size: number } | null;
   install_pending: { version: string; target: string; source: string } | null;
   running_from_updates: boolean;
+  smart_app_control: SmartAppControlState;
 }
 
 export interface ManualUpdate {

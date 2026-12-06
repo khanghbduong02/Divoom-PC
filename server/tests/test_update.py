@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -30,6 +31,18 @@ class FakeClient:
 
     def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
         return self.response
+
+
+class RoutedClient:
+    """Answer each release/marker URL separately, like a real release."""
+
+    def __init__(self, routes: dict[str, FakeResponse]) -> None:
+        self.routes = routes
+        self.requested: list[str] = []
+
+    def request(self, method: str, url: str, **kwargs: object) -> FakeResponse:
+        self.requested.append(url)
+        return self.routes[url]
 
 
 def test_numeric_versions_compare_correctly() -> None:
@@ -104,6 +117,40 @@ def test_pending_download_without_a_folder(tmp_path: Path) -> None:
     assert update.pending_download(tmp_path / "missing", "0.2.16") is None
 
 
+def test_smart_app_control_state_names() -> None:
+    assert update._sac_state_name(0) == "off"
+    assert update._sac_state_name(1) == "on"
+    assert update._sac_state_name(2) == "evaluation"
+    assert update._sac_state_name(9) == "unknown"
+    assert update._sac_state_name("not a number") == "unknown"
+
+
+def test_sac_requires_a_fully_signed_release_when_enforced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new = Path("C:/Temp/GateThemeStudio.exe")
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    monkeypatch.setattr(update, "signature_status", lambda path: "NotSigned")
+    # An outer signature alone is not enough; the release marker is required.
+    assert update._sac_blocks_update(new) is True
+    assert update._sac_blocks_update(new, sac_ready=True) is True
+
+    # A fully signed release with the marker may install.
+    monkeypatch.setattr(update, "signature_status", lambda path: "Valid")
+    assert update._sac_blocks_update(new) is True
+    assert update._sac_blocks_update(new, sac_ready=True) is False
+
+    # An unreadable signature is not a signature Windows will trust.
+    monkeypatch.setattr(update, "signature_status", lambda path: "unknown")
+    assert update._sac_blocks_update(new, sac_ready=True) is True
+
+    # Evaluation mode and a disabled policy block nothing.
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "evaluation")
+    assert update._sac_blocks_update(new) is False
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "off")
+    assert update._sac_blocks_update(new) is False
+
+
 def _recovery_fixture(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -125,7 +172,70 @@ def _recovery_fixture(
     )
     monkeypatch.setattr(update.sys, "executable", str(here))
     monkeypatch.setattr(update.sys, "frozen", True, raising=False)
+    # Keep these tests off the host's actual policy, PowerShell and delays.
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "off")
+    monkeypatch.setattr(update.time, "sleep", lambda seconds: None)
     return here, target, script, updates
+
+
+def _write_fallback_marker(
+    exe: Path,
+    *,
+    sha: str | None = None,
+    fully_signed: bool = True,
+    version: str | None = None,
+) -> Path:
+    marker = exe.with_name(exe.name + ".sac-ready.json")
+    marker.write_text(
+        json.dumps(
+            {
+                "fully_signed": fully_signed,
+                "sha256": sha or hashlib.sha256(exe.read_bytes()).hexdigest(),
+                "version": version or update.__version__,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return marker
+
+
+def test_recovery_under_sac_requires_the_fallback_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    monkeypatch.setattr(update, "signature_status", lambda path: "Valid")
+
+    # A valid outer signature is not enough: without the marker written beside
+    # the download, SAC may still block the bundled modules after the copy.
+    assert update.recover_from_failed_update() is False
+    assert target.read_bytes() == b"old build"
+    assert script.exists()
+
+    # A marker for a different file is also refused.
+    _write_fallback_marker(here, sha="0" * 64)
+    assert update.recover_from_failed_update() is False
+    assert target.read_bytes() == b"old build"
+
+    _write_fallback_marker(here)
+    started: list[list[str]] = []
+
+    class Running:
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        update.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or Running()
+    )
+
+    assert update.recover_from_failed_update() is True
+    assert target.read_bytes() == b"new build"
+    assert started and started[0][0] == str(target)
+    assert not script.exists()
+    assert not here.with_name(here.name + ".sac-ready.json").exists()
+    assert not (updates / "install-pending.json").exists()
 
 
 def test_recover_from_failed_update_installs_and_cleans_up(
@@ -135,8 +245,13 @@ def test_recover_from_failed_update_installs_and_cleans_up(
         pytest.skip("The in-app updater is Windows-only")
     here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
     started: list[list[str]] = []
+
+    class Running:
+        def poll(self) -> None:
+            return None
+
     monkeypatch.setattr(
-        update.subprocess, "Popen", lambda argv, **kwargs: started.append(argv)
+        update.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or Running()
     )
 
     assert update.recover_from_failed_update() is True
@@ -144,9 +259,61 @@ def test_recover_from_failed_update_installs_and_cleans_up(
     assert target.read_bytes() == b"new build"
     assert started and started[0][0] == str(target)
     # The script must not survive a successful recovery: a leftover would copy
-    # this exe over a newer install at the next launch.
+    # this exe over a newer install at the next launch. The backup is gone too.
     assert not script.exists()
     assert not (updates / "install-pending.json").exists()
+    assert not (tmp_path / "GateThemeStudio.exe.old").exists()
+
+
+def test_recover_from_failed_update_refuses_an_unsigned_build_under_smart_app_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    _here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    monkeypatch.setattr(update, "signature_status", lambda path: "NotSigned")
+    started: list[list[str]] = []
+    monkeypatch.setattr(
+        update.subprocess, "Popen", lambda argv, **kwargs: started.append(argv)
+    )
+
+    assert update.recover_from_failed_update() is False
+
+    # The running fallback copy stays, the installed file is untouched, and the
+    # marker explains why. The script remains for a retry once SAC is off.
+    assert target.read_bytes() == b"old build"
+    assert not started
+    assert script.exists()
+    marker = json.loads((updates / "install-pending.json").read_text(encoding="utf-8"))
+    assert marker["target"] == str(target)
+
+
+def test_recover_from_failed_update_keeps_the_fallback_when_the_new_copy_dies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    _here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
+    started: list[list[str]] = []
+
+    class Dead:
+        def poll(self) -> int:
+            return 1
+
+    monkeypatch.setattr(
+        update.subprocess, "Popen", lambda argv, **kwargs: started.append(argv) or Dead()
+    )
+
+    assert update.recover_from_failed_update() is False
+
+    # The copy was made but did not survive; put the installed file back and
+    # keep this fallback running. No false "copy this file" marker.
+    assert target.read_bytes() == b"old build"
+    assert started and started[0][0] == str(target)
+    assert not script.exists()
+    assert not (updates / "install-pending.json").exists()
+    assert not (tmp_path / "GateThemeStudio.exe.old").exists()
 
 
 def test_recover_from_failed_update_ignores_a_script_for_another_version(
@@ -173,6 +340,26 @@ def test_recover_from_failed_update_never_downgrades_a_newer_install(
     os.utime(target, (future, future))
 
     assert update.recover_from_failed_update() is False
+    assert target.read_bytes() == b"old build"
+    assert not script.exists()
+    assert not (updates / "install-pending.json").exists()
+
+
+def test_recovery_sac_never_marks_a_newer_install_for_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    _here, target, script, updates = _recovery_fixture(tmp_path, monkeypatch)
+    future = datetime.now(timezone.utc).timestamp() + 600
+    os.utime(target, (future, future))
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    monkeypatch.setattr(update, "signature_status", lambda path: "NotSigned")
+
+    assert update.recover_from_failed_update() is False
+
+    # The downgrade check runs first: no stale script and no marker telling
+    # the user to copy this older fallback over the newer installed exe.
     assert target.read_bytes() == b"old build"
     assert not script.exists()
     assert not (updates / "install-pending.json").exists()
@@ -261,6 +448,8 @@ def test_running_from_update_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 def test_check_for_update_reads_the_release_assets(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(update, "install_supported", lambda: True)
+    # Keep this test independent of the host's Smart App Control policy.
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "off")
     client = FakeClient(
         FakeResponse(
             200,
@@ -293,6 +482,314 @@ def test_check_for_update_reads_the_release_assets(monkeypatch: pytest.MonkeyPat
     assert info.checksum == "a" * 64
     assert info.download_size == 1234
     assert info.notes == "Small fixes."
+    # Releases without the signed-build marker stay installable only when SAC
+    # is not enforcing.
+    assert info.sac_ready is False
+
+
+def test_check_for_update_disables_install_under_sac_without_a_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    client = FakeClient(
+        FakeResponse(
+            200,
+            {
+                "tag_name": "v0.2.43",
+                "assets": [
+                    {
+                        "name": "GateThemeStudio.exe",
+                        "size": 1234,
+                        "browser_download_url": "https://example.test/app.exe",
+                    }
+                ],
+            },
+        )
+    )
+
+    info = update.check_for_update("0.2.42", client=client)
+
+    assert info.sac_ready is False
+    assert info.install_supported is True
+    # The editor disables Update & restart, so a SAC-on user is not sent
+    # through a 35 MB download only to be refused by the installer.
+    assert info.can_install is False
+
+
+def test_check_for_update_reads_the_sac_ready_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    marker_url = "https://example.test/sac-ready.json"
+    client = RoutedClient(
+        {
+            update.LATEST_RELEASE_API: FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.2.43",
+                    "assets": [
+                        {
+                            "name": "GateThemeStudio.exe",
+                            "size": 1234,
+                            "browser_download_url": "https://example.test/app.exe",
+                            "digest": "sha256:" + "a" * 64,
+                        },
+                        {
+                            "name": "sac-ready.json",
+                            "browser_download_url": marker_url,
+                        },
+                    ],
+                },
+            ),
+            marker_url: FakeResponse(
+                200,
+                {
+                    "fully_signed": True,
+                    "sha256": "a" * 64,
+                    "version": "0.2.43",
+                    "native_files": 131,
+                },
+            ),
+        }
+    )
+
+    info = update.check_for_update("0.2.42", client=client)  # type: ignore[arg-type]
+
+    assert info.sac_ready is True
+    assert client.requested == [update.LATEST_RELEASE_API, marker_url]
+
+
+def test_check_for_update_binds_a_marker_without_an_asset_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    marker_url = "https://example.test/sac-ready.json"
+    checksum_url = "https://example.test/app.sha256"
+    client = RoutedClient(
+        {
+            update.LATEST_RELEASE_API: FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.2.43",
+                    "assets": [
+                        {
+                            "name": "GateThemeStudio.exe",
+                            "size": 1234,
+                            "browser_download_url": "https://example.test/app.exe",
+                        },
+                        {
+                            "name": "GateThemeStudio.exe.sha256",
+                            "browser_download_url": checksum_url,
+                        },
+                        {
+                            "name": "sac-ready.json",
+                            "browser_download_url": marker_url,
+                        },
+                    ],
+                },
+            ),
+            marker_url: FakeResponse(
+                200,
+                {
+                    "fully_signed": True,
+                    "sha256": "a" * 64,
+                    "version": "0.2.43",
+                    "native_files": 131,
+                },
+            ),
+            checksum_url: FakeResponse(
+                200, text="a" * 64 + " *GateThemeStudio.exe\n"
+            ),
+        }
+    )
+
+    info = update.check_for_update("0.2.42", client=client)  # type: ignore[arg-type]
+
+    assert info.sac_ready is True
+    assert info.checksum == "a" * 64
+    assert info.can_install is True
+    assert client.requested == [
+        update.LATEST_RELEASE_API,
+        marker_url,
+        checksum_url,
+    ]
+
+
+def test_check_for_update_rejects_an_unbound_marker_without_an_asset_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    marker_url = "https://example.test/sac-ready.json"
+    checksum_url = "https://example.test/app.sha256"
+    client = RoutedClient(
+        {
+            update.LATEST_RELEASE_API: FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.2.43",
+                    "assets": [
+                        {
+                            "name": "GateThemeStudio.exe",
+                            "size": 1234,
+                            "browser_download_url": "https://example.test/app.exe",
+                        },
+                        {
+                            "name": "GateThemeStudio.exe.sha256",
+                            "browser_download_url": checksum_url,
+                        },
+                        {
+                            "name": "sac-ready.json",
+                            "browser_download_url": marker_url,
+                        },
+                    ],
+                },
+            ),
+            marker_url: FakeResponse(
+                200,
+                {
+                    "fully_signed": True,
+                    "sha256": "b" * 64,
+                    "version": "0.2.43",
+                    "native_files": 131,
+                },
+            ),
+            checksum_url: FakeResponse(
+                200, text="a" * 64 + " *GateThemeStudio.exe\n"
+            ),
+        }
+    )
+
+    info = update.check_for_update("0.2.42", client=client)  # type: ignore[arg-type]
+
+    assert info.sac_ready is False
+    assert info.checksum is None
+    assert info.can_install is False
+
+
+def test_check_for_update_rejects_a_marker_for_another_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    marker_url = "https://example.test/sac-ready.json"
+    client = RoutedClient(
+        {
+            update.LATEST_RELEASE_API: FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.2.43",
+                    "assets": [
+                        {
+                            "name": "GateThemeStudio.exe",
+                            "browser_download_url": "https://example.test/app.exe",
+                            "digest": "sha256:" + "a" * 64,
+                        },
+                        {
+                            "name": "sac-ready.json",
+                            "browser_download_url": marker_url,
+                        },
+                    ],
+                },
+            ),
+            marker_url: FakeResponse(
+                200,
+                {
+                    "fully_signed": True,
+                    "sha256": "a" * 64,
+                    "version": "0.2.42",
+                    "native_files": 131,
+                },
+            ),
+        }
+    )
+
+    info = update.check_for_update("0.2.42", client=client)  # type: ignore[arg-type]
+
+    assert info.sac_ready is False
+
+
+def test_check_for_update_rejects_a_marker_for_another_exe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    marker_url = "https://example.test/sac-ready.json"
+    client = RoutedClient(
+        {
+            update.LATEST_RELEASE_API: FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.2.43",
+                    "assets": [
+                        {
+                            "name": "GateThemeStudio.exe",
+                            "size": 1234,
+                            "browser_download_url": "https://example.test/app.exe",
+                            "digest": "sha256:" + "a" * 64,
+                        },
+                        {
+                            "name": "sac-ready.json",
+                            "browser_download_url": marker_url,
+                        },
+                    ],
+                },
+            ),
+            marker_url: FakeResponse(
+                200,
+                {
+                    "fully_signed": True,
+                    "sha256": "b" * 64,
+                    "version": "0.2.43",
+                    "native_files": 131,
+                },
+            ),
+        }
+    )
+
+    info = update.check_for_update("0.2.42", client=client)  # type: ignore[arg-type]
+
+    assert info.sac_ready is False
+
+
+def test_check_for_update_rejects_an_unsigned_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "install_supported", lambda: True)
+    marker_url = "https://example.test/sac-ready.json"
+    client = RoutedClient(
+        {
+            update.LATEST_RELEASE_API: FakeResponse(
+                200,
+                {
+                    "tag_name": "v0.2.43",
+                    "assets": [
+                        {
+                            "name": "GateThemeStudio.exe",
+                            "size": 1234,
+                            "browser_download_url": "https://example.test/app.exe",
+                            "digest": "sha256:" + "a" * 64,
+                        },
+                        {
+                            "name": "sac-ready.json",
+                            "browser_download_url": marker_url,
+                        },
+                    ],
+                },
+            ),
+            marker_url: FakeResponse(
+                200,
+                {
+                    "fully_signed": False,
+                    "sha256": "a" * 64,
+                    "version": "0.2.43",
+                    "native_files": 131,
+                },
+            ),
+        }
+    )
+
+    info = update.check_for_update("0.2.42", client=client)  # type: ignore[arg-type]
+
+    assert info.sac_ready is False
 
 
 def test_check_for_update_handles_an_older_release(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -358,6 +855,7 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
         (tmp_path / "apply-update.ready").write_text("ready", encoding="ascii")
         return FakeHelper()
 
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "off")
     monkeypatch.setattr(update.subprocess, "Popen", fake_popen)
     script = update.launch_updater(
         new,
@@ -379,12 +877,68 @@ def test_updater_helper_clears_pyinstaller_environment(tmp_path: Path, monkeypat
     # the updates folder instead of silently restarting the old build.
     assert "replacement failed; trying the downloaded copy" in text
     assert "new process started from the updates folder" in text
+    assert "$newMarker = $new + '.sac-ready.json'" in text
+    # A new process can start and still be killed immediately (Smart App
+    # Control blocking an unsigned module). Restore the previous version
+    # rather than leaving an exe Windows refuses to launch.
+    assert "HasExited" in text
+    assert "Start-Sleep -Seconds 6" in text
+    assert "restoring the previous version" in text
+    assert "previous version started again" in text
     assert f"$version = '{update.__version__}'" in text
     # The helper runs with its workdir inside the updates folder. Relative
     # log/marker paths made it look for updates/updates/... and never signal
     # readiness, so the app timed out and stayed open after downloading.
     assert f"$log = '{tmp_path / 'apply-update.log'}'" in text
     assert f"$ready = '{tmp_path / 'apply-update.ready'}'" in text
+
+
+def test_launch_updater_refuses_an_unsigned_update_under_smart_app_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if sys.platform != "win32":
+        pytest.skip("The in-app updater is Windows-only")
+    target = tmp_path / "GateThemeStudio.exe"
+    new = tmp_path / "GateThemeStudio-new.exe"
+    target.write_bytes(b"old")
+    new.write_bytes(b"new")
+    monkeypatch.setattr(update, "smart_app_control_state", lambda: "on")
+    monkeypatch.setattr(update, "signature_status", lambda path: "NotSigned")
+
+    with pytest.raises(update.UpdateError, match="Smart App Control"):
+        update.launch_updater(new, current_exe=target, data_dir=tmp_path)
+
+    # Nothing may be scheduled: the helper would replace the working exe with
+    # the build Windows refuses to start. The refused download is removed so
+    # it is not advertised as a pending install.
+    assert not (tmp_path / "apply-update.ps1").exists()
+    assert not new.exists()
+
+
+def test_signature_status_reads_powershell(monkeypatch: pytest.MonkeyPatch) -> None:
+    if sys.platform != "win32":
+        pytest.skip("Authenticode probing is Windows-only")
+
+    class Result:
+        returncode = 0
+        stdout = "Valid\r\n"
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> Result:
+        calls.append(argv)
+        return Result()
+
+    monkeypatch.setattr(update.subprocess, "run", fake_run)
+    assert update.signature_status(Path("C:/Temp/GateThemeStudio.exe")) == "Valid"
+    assert any("Get-AuthenticodeSignature" in part for part in calls[0])
+
+    class Failed:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(update.subprocess, "run", lambda *args, **kwargs: Failed())
+    assert update.signature_status(Path("C:/Temp/GateThemeStudio.exe")) == "unknown"
 
 
 def test_restart_args_reopen_the_editor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -397,6 +951,52 @@ def test_restart_args_reopen_the_editor(monkeypatch: pytest.MonkeyPatch) -> None
     # restarted process.
     monkeypatch.setattr(update.sys, "argv", ["GateThemeStudio.exe", "--restarted"])
     assert update._restart_args().count("--restarted") == 1
+
+
+def test_download_writes_the_sac_marker_beside_the_exe(tmp_path: Path) -> None:
+    payload = b"signed build bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    info = update.UpdateInfo(
+        current_version="0.2.42",
+        latest_version="0.2.43",
+        available=True,
+        can_install=True,
+        install_supported=True,
+        download_url="https://example.test/app.exe",
+        checksum_url=None,
+        checksum=digest,
+        download_size=None,
+        notes=None,
+        tag="v0.2.43",
+        sac_ready=True,
+        sac_ready_marker={
+            "fully_signed": True,
+            "sha256": digest,
+            "version": "0.2.43",
+        },
+    )
+
+    class StreamResponse:
+        status_code = 200
+
+        def iter_bytes(self, size: int):
+            yield payload
+
+    class Stream:
+        def __enter__(self) -> StreamResponse:
+            return StreamResponse()
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class DownloadClient:
+        def stream(self, *args: object, **kwargs: object) -> Stream:
+            return Stream()
+
+    target = update.download_update(info, tmp_path, client=DownloadClient())  # type: ignore[arg-type]
+
+    sidecar = target.with_name(target.name + ".sac-ready.json")
+    assert json.loads(sidecar.read_text(encoding="utf-8"))["sha256"] == digest
 
 
 def test_download_rejects_a_bad_checksum(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -41,6 +41,8 @@ def _draw_layer(
     temperature_unit: str,
     draw_gauge_value: bool = True,
     draw_unit: bool = True,
+    draw_shapes: bool = True,
+    draw_marks: bool = False,
 ) -> None:
     if not layer.visible:
         return
@@ -55,15 +57,63 @@ def _draw_layer(
             temperature_unit,
             draw_value=draw_gauge_value,
             draw_unit=draw_unit,
+            draw_sweep=draw_shapes,
         )
+        if draw_marks:
+            point = widgets.gauge_point(layer, value)
+            if point is not None:
+                x, y = point
+                draw.rectangle(
+                    (round(x) - widgets.DASH_HALF_WIDTH, round(y), round(x) + widgets.DASH_HALF_WIDTH, round(y)),
+                    fill=layer.color,
+                )
     elif layer.kind == "metric" and layer.widget == "bar":
-        widgets.draw_bar(draw, layer, value)
+        widgets.draw_bar(draw, layer, value, draw_fill=draw_shapes)
+        if draw_marks:
+            cells = widgets.bar_fill_cells(layer, value)
+            if cells > 0:
+                top = layer.y + max(
+                    0, (layer.h - widgets.BAR_HEIGHT) // 2
+                )
+                draw.rectangle(
+                    (
+                        layer.x,
+                        top,
+                        layer.x + cells * widgets.BAR_CELL - 1,
+                        top + widgets.BAR_HEIGHT - 1,
+                    ),
+                    fill=layer.color,
+                )
     elif layer.kind == "metric" and layer.widget == "line":
         cutoff = now.timestamp() - max(1, layer.history_minutes) * 60
         samples = [
             (stamp, item) for stamp, item in history.get(layer.metric, []) if stamp >= cutoff
         ]
-        widgets.draw_line(draw, layer, samples, temperature_unit)
+        widgets.draw_line(
+            draw, layer, samples, temperature_unit, draw_series=draw_shapes
+        )
+        if draw_marks:
+            # The preview shows the same filled area the device receives, so
+            # the editor cannot promise a line the Gate will not draw.
+            for left, y, text in widgets.line_rows(
+                layer,
+                widgets.line_points(layer, samples, temperature_unit),
+                widgets.line_mark_limit(layer),
+            ):
+                top = y - widgets.LINE_BLOCK_HEIGHT // 2
+                for index, cell in enumerate(text):
+                    if cell != widgets.LINE_BLOCK:
+                        continue
+                    start = left + index * widgets.LINE_CELL
+                    draw.rectangle(
+                        (
+                            start,
+                            top,
+                            start + widgets.LINE_CELL - 1,
+                            top + widgets.LINE_BLOCK_HEIGHT - 1,
+                        ),
+                        fill=layer.color,
+                    )
     else:
         widgets.draw_number(draw, layer, value, now, temperature_unit)
 
@@ -77,6 +127,7 @@ def render_panel_frames(
     history: History | None = None,
     temperature_unit: str = "c",
     static_only: bool = False,
+    live_marks: bool = False,
     max_frames: int = 40,
 ) -> list[tuple[Image.Image, int]]:
     """Render one panel, preserving an animated GIF background.
@@ -143,6 +194,12 @@ def render_panel_frames(
                 draw_unit=not (
                     static_only and index + 1 > MAX_NATIVE_ITEMS
                 ),
+                # With live marks the plate carries only each chart's track;
+                # the gauge marker, bar fill and line series arrive as items.
+                # The preview draws the same marks so the editor matches the
+                # Gate.
+                draw_shapes=not live_marks,
+                draw_marks=live_marks and not static_only,
             )
         rendered.append((canvas, delay))
     return rendered
@@ -157,6 +214,7 @@ def render_panel(
     history: History | None = None,
     temperature_unit: str = "c",
     static_only: bool = False,
+    live_marks: bool = False,
 ) -> Image.Image:
     """Render the first frame, used by the live editor preview."""
     return render_panel_frames(
@@ -167,6 +225,7 @@ def render_panel(
         history=history,
         temperature_unit=temperature_unit,
         static_only=static_only,
+        live_marks=live_marks,
         max_frames=1,
     )[0][0]
 
@@ -180,6 +239,7 @@ def render_all(
     history: History | None = None,
     temperature_unit: str = "c",
     static_only: bool = False,
+    live_marks: bool = False,
 ) -> list[Image.Image]:
     now = now or datetime.now()
     return [
@@ -191,6 +251,7 @@ def render_all(
             history=history,
             temperature_unit=temperature_unit,
             static_only=static_only,
+            live_marks=live_marks,
         )
         for panel in theme.panels
     ]
@@ -205,6 +266,7 @@ def render_all_frames(
     history: History | None = None,
     temperature_unit: str = "c",
     static_only: bool = False,
+    live_marks: bool = False,
     max_frames: int = 40,
 ) -> list[list[tuple[Image.Image, int]]]:
     """Render every panel while preserving animated backgrounds."""
@@ -218,6 +280,7 @@ def render_all_frames(
             history=history,
             temperature_unit=temperature_unit,
             static_only=static_only,
+            live_marks=live_marks,
             max_frames=max_frames,
         )
         for panel in theme.panels

@@ -7,6 +7,44 @@ import type {
   UpdateStatus,
 } from "../types";
 
+//: Seconds offered for a live frame push.  The Gate needs about a second and a
+//: half to paint one, so the list starts at the 2 s floor the server accepts.
+const FRAME_REFRESH_OPTIONS = [2, 3, 5, 10, 15, 30, 60];
+
+//: Seconds offered for a classic plate redraw.  Every redraw shows Loading, so
+//: the list starts at the 15 s floor the server accepts.
+const CLASSIC_REFRESH_OPTIONS = [15, 30, 60, 120, 300];
+
+type ChartMode = "smooth" | "text" | "classic";
+
+function chartModeOf(settings: SettingsModel): ChartMode {
+  if (settings.smooth_live) return "smooth";
+  return settings.live_marks ? "text" : "classic";
+}
+
+function chartModePatch(mode: string, settings: SettingsModel): Partial<SettingsModel> {
+  if (mode === "text") {
+    return { smooth_live: false, live_marks: true };
+  }
+  if (mode === "classic") {
+    return {
+      smooth_live: false,
+      live_marks: false,
+      artwork_refresh: Math.max(15, settings.artwork_refresh),
+    };
+  }
+  // Coming from a classic plate the stored interval is a minute or more, which
+  // would look static; three seconds is the default frame cadence.
+  return { smooth_live: true, live_marks: false, artwork_refresh: 3 };
+}
+
+function chartRefreshLabel(seconds: number): string {
+  if (seconds % 60 === 0) {
+    return seconds === 60 ? "1 minute" : `${seconds / 60} minutes`;
+  }
+  return `${seconds} seconds`;
+}
+
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -168,6 +206,10 @@ export default function Settings({ open, onClose }: Props) {
     }
   };
 
+  const chartMode = settings ? chartModeOf(settings) : "smooth";
+  const refreshOptions =
+    chartMode === "smooth" ? FRAME_REFRESH_OPTIONS : CLASSIC_REFRESH_OPTIONS;
+
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(event) => event.stopPropagation()}>
@@ -210,7 +252,7 @@ export default function Settings({ open, onClose }: Props) {
                 <input
                   id="push-interval"
                   type="number"
-                  min={0.5}
+                  min={2}
                   max={60}
                   step={0.5}
                   value={interval}
@@ -222,7 +264,7 @@ export default function Settings({ open, onClose }: Props) {
                       setIntervalText(String(settings.push_interval));
                       return;
                     }
-                    const clamped = Math.min(60, Math.max(0.5, value));
+                    const clamped = Math.min(60, Math.max(2, value));
                     setIntervalText(String(clamped));
                     if (clamped !== settings.push_interval) {
                       void save({ push_interval: clamped });
@@ -231,78 +273,60 @@ export default function Settings({ open, onClose }: Props) {
                 />
                 <span className="hint">seconds</span>
               </div>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={settings.native_stats}
-                  disabled={busy || !settings.auto_push}
-                  onChange={(event) => void save({ native_stats: event.target.checked })}
-                />
-                <span>
-                  Native sensor updates
-                  <em>
-                    Sends temperatures, percentages, clocks, dates and gauge values as text on the
-                    Gate instead of re-uploading each panel. Gauge rings, bar fills and graph lines
-                    are drawn into the panel image and redraw on the interval below. Needs LAN
-                    access so the Gate can fetch the static background.
-                  </em>
-                </span>
-              </label>
-              {settings.native_stats && (
-                <>
-                  <div className="inline-row">
-                    <label htmlFor="artwork-refresh">Panel artwork</label>
-                    <select
-                      id="artwork-refresh"
-                      value={settings.artwork_refresh}
-                      disabled={busy || !settings.auto_push}
-                      onChange={(event) =>
-                        void save({ artwork_refresh: Number(event.target.value) })
-                      }
-                    >
-                      {![0, 30, 60, 300].includes(settings.artwork_refresh) && (
-                        <option value={settings.artwork_refresh}>
-                          {settings.artwork_refresh} seconds
-                        </option>
-                      )}
-                      <option value={30}>Every 30 seconds</option>
-                      <option value={60}>Every minute</option>
-                      <option value={300}>Every 5 minutes</option>
-                      <option value={0}>Only when I press Apply (still picture)</option>
-                    </select>
-                  </div>
-                  <p className="hint">
-                    The Gate shows its Loading screen while it fetches a redrawn image, so a longer
-                    interval means fewer flashes. &ldquo;Only when I press Apply&rdquo; stops all
-                    scheduled redraws: gauge rings, bar fills and graph lines then hold their last
-                    shape until you press Apply (starting the app, a reconnect, a resumed panel or
-                    a settings change still redraws once), while temperatures, percentages, clocks
-                    and dates keep updating.
-                  </p>
-                </>
-              )}
-              {settings.native_stats && !settings.allow_lan && (
-                <div className="settings-callout">
-                  <p className="hint">
-                    Native updates are paused. The Gate must fetch the panel background from this PC
-                    over your local network. Until LAN access is on and Gate Theme Studio is
-                    restarted, panels use regular image updates.
-                  </p>
-                  <button
-                    type="button"
-                    className="button-small"
+              <div className="inline-row">
+                <label htmlFor="chart-mode">Live charts</label>
+                <select
+                  id="chart-mode"
+                  value={chartMode}
+                  disabled={busy}
+                  onChange={(event) =>
+                    void save(chartModePatch(event.target.value, settings))
+                  }
+                >
+                  <option value="smooth">Smooth — full frames</option>
+                  <option value="text">Text marks</option>
+                  <option value="classic">Classic picture</option>
+                </select>
+              </div>
+              {chartMode !== "text" && (
+                <div className="inline-row">
+                  <label htmlFor="chart-refresh">
+                    {chartMode === "smooth"
+                      ? "New frame every"
+                      : "Redraw the picture every"}
+                  </label>
+                  <select
+                    id="chart-refresh"
+                    value={settings.artwork_refresh}
                     disabled={busy}
-                    onClick={() =>
-                      void save(
-                        { allow_lan: true },
-                        "LAN access is on. Restart Gate Theme Studio for native panels to start.",
-                      )
+                    onChange={(event) =>
+                      void save({ artwork_refresh: Number(event.target.value) })
                     }
                   >
-                    Allow LAN access
-                  </button>
+                    {!refreshOptions.includes(settings.artwork_refresh) && (
+                      <option value={settings.artwork_refresh}>
+                        {chartRefreshLabel(settings.artwork_refresh)}
+                      </option>
+                    )}
+                    {refreshOptions.map((seconds) => (
+                      <option key={seconds} value={seconds}>
+                        {chartRefreshLabel(seconds)}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
+              <p className="hint">
+                <strong>Smooth</strong> pushes the editor&apos;s own rendering as one
+                128×128 frame every few seconds. A single frame paints in place on the
+                Gate, so the graphs, gauges and numbers are the editor&apos;s pixels and
+                the panel never shows its Loading screen. <strong>Text marks</strong>{" "}
+                keeps one picture and moves the charts as device text — no bandwidth, but
+                the device font has no solid block, so a graph reads as characters.{" "}
+                <strong>Classic picture</strong> reloads a hosted picture on the picked
+                interval and shows Loading each time. Press <strong>Apply</strong> after a
+                layout, colour or background change.
+              </p>
             </section>
 
             <section className="step">
@@ -419,24 +443,6 @@ export default function Settings({ open, onClose }: Props) {
               </label>
             </section>
 
-            <section className="step">
-              <h3>LAN access</h3>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={settings.allow_lan}
-                  disabled={busy}
-                  onChange={(event) => void save({ allow_lan: event.target.checked })}
-                />
-                <span>
-                  Allow LAN access (phones and other devices)
-                  <em>
-                    Lets the Gate fetch native backgrounds and lets phones on this network open
-                    the editor. Only while you trust the network. Takes effect after a restart.
-                  </em>
-                </span>
-              </label>
-            </section>
 
             <section className="step">
               <h3>Updates</h3>
@@ -453,6 +459,21 @@ export default function Settings({ open, onClose }: Props) {
               ) : (
                 <p className="hint">Update status has not been checked yet.</p>
               )}
+              {updateStatus?.smart_app_control === "on" && update?.available &&
+                (update.sac_ready ? (
+                  <p className="hint settings-note">
+                    This update is fully signed for Smart App Control, including the
+                    native modules bundled inside the exe.
+                  </p>
+                ) : (
+                  <p className="hint settings-note is-error">
+                    Windows Smart App Control is on and this update is unsigned, so
+                    Windows will stop it before it starts. There is no per-app allowlist:
+                    turn Smart App Control off in Windows Security → App &amp; browser
+                    control, or install a fully signed build. Recent Windows 11 can switch
+                    it back on in the same Windows Security page.
+                  </p>
+                ))}
               <div className="inline-row">
                 <button
                   type="button"

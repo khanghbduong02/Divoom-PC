@@ -23,6 +23,20 @@ TOOLS = ROOT.parent / "tools"
 SENSOR_HELPER = TOOLS / "LibreHardwareMonitor"
 SENSOR_SETUP = TOOLS / "setup-sensors.ps1"
 
+#: Modules PyInstaller cannot infer from the entry point alone. Shared with the
+#: signed build spec so both builds package the same runtime.
+HIDDEN_IMPORTS = [
+    "uvicorn.logging",
+    "uvicorn.loops.auto",
+    "uvicorn.loops.asyncio",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.http.h11_impl",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.protocols.websockets.websockets_impl",
+    "uvicorn.lifespan.on",
+    "pystray._win32",
+]
+
 
 def make_icon(path: Path) -> Path | None:
     """Render the tray logo to an .ico so the exe has a real icon."""
@@ -66,25 +80,9 @@ def main() -> int:
         f"{PACKAGE / 'static'}{separator}gate_studio/static",
         "--add-data",
         f"{SENSOR_SETUP}{separator}tools",
-        "--hidden-import",
-        "uvicorn.logging",
-        "--hidden-import",
-        "uvicorn.loops.auto",
-        "--hidden-import",
-        "uvicorn.loops.asyncio",
-        "--hidden-import",
-        "uvicorn.protocols.http.auto",
-        "--hidden-import",
-        "uvicorn.protocols.http.h11_impl",
-        "--hidden-import",
-        "uvicorn.protocols.websockets.auto",
-        "--hidden-import",
-        "uvicorn.protocols.websockets.websockets_impl",
-        "--hidden-import",
-        "uvicorn.lifespan.on",
-        "--hidden-import",
-        "pystray._win32",
     ]
+    for module in HIDDEN_IMPORTS:
+        args.extend(["--hidden-import", module])
     if (SENSOR_HELPER / "LibreHardwareMonitor.exe").exists():
         # Bundle it when available so first-run setup works offline.  If this
         # checkout does not have the ignored tools folder, the setup script

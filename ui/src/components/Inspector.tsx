@@ -507,9 +507,8 @@ export default function Inspector({
                 <p className="hint">
                   The dial fills between Minimum and Maximum and shows the value in the
                   middle. Thin layers are grown to a square when you pick a gauge. The value
-                  updates with every reading; the dial itself is baked into the panel image,
-                  so its fill redraws on the artwork interval in Settings (or when you press
-                  Apply).
+                  updates with every reading. The whole panel is sent as one still frame, so
+                  the dial moves exactly as drawn.
                 </p>
               )}
               {layer.widget === "line" && (

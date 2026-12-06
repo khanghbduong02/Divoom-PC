@@ -222,6 +222,15 @@ def test_send_frames_batches_independent_panels_in_one_command_list(fake_gate: i
     assert base64.b64decode(commands[1]["PicData"]) == b"\xff\xd8panel-b"
 
 
+def test_clear_text_removes_every_overlay(fake_gate: int) -> None:
+    with DeviceTransport("127.0.0.1", fake_gate, TOKEN, HW400) as gate:
+        gate.clear_text(4)
+    sent = _Handler.received[-1]
+    assert sent["Command"] == "Draw/ClearHttpText"
+    assert sent["LcdId"] == 4
+    assert sent["TextId"] == -1
+
+
 def test_send_item_list_uses_fast_update_without_background(fake_gate: int) -> None:
     items = [{"TextId": 3, "type": 22, "TextString": "42%"}]
     with DeviceTransport("127.0.0.1", fake_gate, TOKEN, HW400) as gate:

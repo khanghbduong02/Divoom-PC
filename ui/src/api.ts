@@ -188,7 +188,13 @@ export const api = {
       body: JSON.stringify({ panel }),
     }),
   send: (panels?: number[], theme?: Theme) =>
-    request<{ results: SendResult[]; skipped?: number[] }>("/api/send", {
+    request<{
+      results: SendResult[];
+      skipped?: number[];
+      native?: boolean;
+      preparing?: boolean;
+      stale?: boolean;
+    }>("/api/send", {
       method: "POST",
       body: JSON.stringify({ panels: panels ?? null, theme: theme ?? null }),
     }),

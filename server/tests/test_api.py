@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +17,7 @@ from PIL import Image
 from gate_studio.api import (
     _active_native_panels,
     _missing_native_panels,
+    _native_background_due,
     _push,
     _setup_native,
     _update_native,
@@ -23,7 +26,7 @@ from gate_studio.api import (
 from gate_studio.config import ConfigStore
 from gate_studio.device.external import ExternalSnapshot
 from gate_studio.library import SavedLibrary
-from gate_studio.models import Layer, Panel, PausedPanel
+from gate_studio.models import Background, Layer, Panel, PausedPanel
 from gate_studio.native import NativePanel
 from gate_studio.update import UpdateError, UpdateInfo
 
@@ -38,6 +41,10 @@ def client(store: ConfigStore):
     app = create_app(store, static_dir=tmp_path_missing())
     with TestClient(app) as test_client:
         test_client.headers.update({"Authorization": f"Bearer {store.token()}"})
+        # Most API tests exercise the JPEG/native fallback; the frame path
+        # has its own focused tests.
+        test_client.app.state.gate.config.settings.allow_lan = False
+        test_client.app.state.gate.config.settings.smooth_live = False
         yield test_client
 
 
@@ -257,17 +264,62 @@ def test_send_applies_only_the_requested_panel(client: TestClient, monkeypatch) 
     assert state.applied_theme.panels[1].background.color == "#BBBBBB"
 
 
+def test_send_clears_old_overlays_before_a_smooth_frame(
+    client: TestClient, monkeypatch
+) -> None:
+    """Apply/Send all owns the screen even if the external watcher has not paused
+    it: it must re-clear any surviving item list before the first frame."""
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.config.settings.smooth_live = True
+    # An old item list may still be on the Gate after an Apply.
+
+    class SmoothTransport:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, int]] = []
+
+        def clear_text(self, panel: int) -> None:
+            self.events.append(("clear", panel))
+
+        def send_frame(self, payload, panels, pic_id, timeout=None):
+            self.events.append(("frame", panels[0]))
+            return {"error_code": 0}
+
+    transport = SmoothTransport()
+    state.transport = lambda: transport  # type: ignore[method-assign]
+    monkeypatch.setattr("gate_studio.api._lan_ip", lambda: "192.168.0.10")
+
+    theme = client.get("/api/theme").json()["theme"]
+    theme["panels"][4]["layers"] = [
+        {
+            "id": "temp",
+            "kind": "metric",
+            "metric": "cpu_temp",
+            "widget": "number",
+            "x": 8,
+            "y": 8,
+            "w": 48,
+            "h": 16,
+        }
+    ]
+    assert client.put("/api/theme", json=theme).status_code == 200
+
+    response = client.post("/api/send", json={"panels": [4]})
+
+    assert response.status_code == 200
+    assert transport.events[:2] == [("clear", 4), ("frame", 4)]
+
+
 def test_send_routes_a_temperature_only_panel_to_native_artwork(
     client: TestClient, monkeypatch
 ) -> None:
     """A temperature-only panel uses native mode: its value is a live item and
     its background is hosted once, not re-uploaded as JPEG frames."""
-    assert (
-        client.put(
-            "/api/config/settings", json={"native_stats": True, "allow_lan": True}
-        ).status_code
-        == 200
-    )
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.config.settings.smooth_live = False
     theme = client.get("/api/theme").json()["theme"]
     theme["panels"][4]["layers"] = [
         {
@@ -457,13 +509,96 @@ def test_active_native_includes_a_gauge_only_panel(client: TestClient) -> None:
     assert 0 in _active_native_panels(state, theme, [0])
 
 
+def test_active_native_includes_a_background_only_panel(client: TestClient) -> None:
+    """A panel with only a background must not fall back to a JPEG push."""
+    state = client.app.state.gate
+    theme = state.config.theme.model_copy(deep=True)
+    theme.panels[0] = Panel(background=Background(color="#123456"))
+    assert 0 in _active_native_panels(state, theme, [0])
+
+
+def test_send_reports_when_the_plate_is_still_preparing(
+    client: TestClient, monkeypatch
+) -> None:
+    """Do not tell the user a chart panel was applied while its plate waits for
+    history; the push loop installs it a few seconds later."""
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.config.settings.smooth_live = False
+    state.last_error = None
+    theme = client.get("/api/theme").json()["theme"]
+    theme["panels"][0]["layers"] = [
+        {"kind": "metric", "metric": "ram_percent", "widget": "gauge"}
+    ]
+    assert client.put("/api/theme", json=theme).status_code == 200
+    pushed: list[list[int]] = []
+    monkeypatch.setattr("gate_studio.api._setup_native", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        "gate_studio.api._push",
+        lambda state, panels, images: pushed.append(list(panels)) or [],
+    )
+
+    response = client.post("/api/send", json={"panels": [0]})
+
+    assert response.status_code == 200
+    assert response.json()["preparing"] is True
+    assert response.json()["results"] == []
+    assert pushed == []
+
+
+def test_send_reports_a_kept_chart_plate(
+    client: TestClient, monkeypatch
+) -> None:
+    """An existing chart plate kept for short history is not 'preparing':
+    the push loop will not retry it, so the user must Apply again later."""
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.config.settings.smooth_live = False
+    state.last_error = None
+    state.native_stale = {0}
+    state.native_pending.clear()
+    theme = client.get("/api/theme").json()["theme"]
+    theme["panels"][0]["layers"] = [
+        {"kind": "metric", "metric": "ram_percent", "widget": "line"}
+    ]
+    assert client.put("/api/theme", json=theme).status_code == 200
+    monkeypatch.setattr("gate_studio.api._setup_native", lambda *args, **kwargs: True)
+
+    response = client.post("/api/send", json={"panels": [0]})
+
+    assert response.status_code == 200
+    assert response.json()["stale"] is True
+    assert "preparing" not in response.json()
+
+
+def test_native_background_fetch_is_reported(
+    client: TestClient, store: ConfigStore
+) -> None:
+    """A command reply is not proof that the Gate fetched the hosted plate."""
+    state = client.app.state.gate
+    name = "native-test-2-abc123.gif"
+    store.ensure_dirs()
+    Image.new("RGB", (2, 2), (1, 2, 3)).save(store.media_path(name), format="GIF")
+
+    assert client.get(f"/media/{name}").status_code == 200
+    assert state.native_fetches == 1
+    assert state.native_last_fetch["panel"] == 2
+    assert state.native_last_fetch_by_panel[2]["name"] == name
+
+    diagnostics = client.get("/api/diagnostics").json()["native"]
+    assert diagnostics["fetches"] == 1
+    assert diagnostics["last_fetch"]["name"] == name
+
+
 def test_native_update_skips_a_panel_with_no_text(client: TestClient) -> None:
-    """A graph-only panel must not send an empty ItemList (the device rejects
-    it and the old code marked the whole Gate offline)."""
+    """A panel with no visible items must not send an empty ItemList (the
+    device rejects it and the old code marked the whole Gate offline)."""
     state = client.app.state.gate
     state.applied_theme = state.applied_theme.model_copy(deep=True)
     state.applied_theme.panels[0].layers = [
-        Layer.metric_layer("ram_percent", widget="line")
+        Layer.metric_layer("ram_percent", widget="number", visible=False)
     ]
     state.native_layouts = {0: NativePanel(panel=0, background_name="native.gif")}
     sent: list[object] = []
@@ -477,13 +612,172 @@ def test_native_update_skips_a_panel_with_no_text(client: TestClient) -> None:
     assert sent == []
 
 
-def test_apply_pushes_static_panels_alongside_native(
+def test_settings_api_switches_the_chart_mode_and_keeps_invariants(
+    client: TestClient,
+) -> None:
+    """The style switch rebuilds every panel; the removed switches stay off."""
+    state = client.app.state.gate
+    state.config.settings.live_marks = False
+    state.config.settings.artwork_refresh = 60
+    state.config.settings.smooth_live = False
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.native_layouts = {0: NativePanel(panel=0, background_name="native.gif")}
+
+    body = client.put(
+        "/api/config/settings",
+        json={
+            "smooth_live": True,
+            "native_stats": False,
+            "allow_lan": False,
+        },
+    ).json()
+
+    assert state.config.settings.smooth_live is True
+    assert state.config.settings.live_marks is False
+    assert state.config.settings.native_stats is True
+    assert state.config.settings.allow_lan is True
+    # A classic plate's minute is a redraw gap, not a frame cadence: entering
+    # Smooth without an interval clamps it to the three-second default.
+    assert state.config.settings.artwork_refresh == 3
+    assert body["settings"]["smooth_live"] is True
+    # The panels carry the other style's pixels, so they are rebuilt.
+    assert state.native_layouts == {}
+
+    body = client.put("/api/config/settings", json={"artwork_refresh": 2}).json()
+    assert body["settings"]["artwork_refresh"] == 2
+
+    body = client.put(
+        "/api/config/settings", json={"smooth_live": False, "live_marks": True}
+    ).json()
+    assert body["settings"]["live_marks"] is True
+    assert body["settings"]["artwork_refresh"] == 0
+    # The plate pixels differ between the two styles, so it has to be rebuilt.
+    assert state.native_layouts == {}
+    swapped = client.put("/api/config/settings", json={"live_marks": False}).json()
+    assert swapped["settings"]["live_marks"] is False
+    assert swapped["settings"]["smooth_live"] is False
+    assert swapped["settings"]["artwork_refresh"] == 60
+
+    # Text marks are an explicit choice: the stored file never keeps both on.
+    client.put("/api/config/settings", json={"smooth_live": True})
+    both = client.put("/api/config/settings", json={"live_marks": True}).json()
+    assert both["settings"]["smooth_live"] is False
+    assert both["settings"]["live_marks"] is True
+    assert both["settings"]["artwork_refresh"] == 0
+
+    # One request that asks for both keeps frames, as the normalizer does.
+    frames = client.put(
+        "/api/config/settings", json={"smooth_live": True, "live_marks": True}
+    ).json()
+    assert frames["settings"]["smooth_live"] is True
+    assert frames["settings"]["live_marks"] is False
+
+
+def test_a_cadence_change_pushes_on_the_new_clock(client: TestClient) -> None:
+    """Picking 2 s while the old 5-minute clock is armed must not wait it out."""
+    state = client.app.state.gate
+    state.config.settings.smooth_live = True
+    state.smooth_due = time.monotonic() + 600.0
+
+    client.put("/api/config/settings", json={"artwork_refresh": 2})
+
+    assert state.smooth_due == 0.0
+
+
+def test_a_classic_redraw_interval_is_the_users_choice(client: TestClient) -> None:
+    """A classic plate can follow the readings every 15 s if the user accepts
+    that many Loading screens; live marks ignore the interval entirely."""
+    state = client.app.state.gate
+    state.config.settings.live_marks = False
+    state.config.settings.artwork_refresh = 60
+
+    body = client.put("/api/config/settings", json={"artwork_refresh": 15}).json()
+    assert body["settings"]["artwork_refresh"] == 15
+    assert state.config.settings.artwork_refresh == 15
+
+    client.put("/api/config/settings", json={"live_marks": True})
+    body = client.put("/api/config/settings", json={"artwork_refresh": 15}).json()
+    assert body["settings"]["artwork_refresh"] == 0
+
+
+def test_a_fifteen_second_plate_is_due_after_fifteen_seconds(
     client: TestClient, monkeypatch
 ) -> None:
-    """A static-only panel in a native theme must still reach the Gate."""
+    """The picker is not decorative: the redraw clock honours 15 s, and live
+    marks never schedule a redraw whatever the stored interval is."""
     state = client.app.state.gate
     state.config.settings.native_stats = True
     state.config.settings.allow_lan = True
+    state.config.settings.live_marks = False
+    state.config.settings.artwork_refresh = 15
+    state.applied_theme.panels[0].layers = [
+        Layer(kind="metric", metric="cpu_percent", widget="gauge")
+    ]
+    state.native_layouts = {
+        0: NativePanel(
+            panel=0,
+            background_name="native.gif",
+            installed_at=100.0,
+            redraw_at=100.0,
+        )
+    }
+
+    monkeypatch.setattr("gate_studio.api.time.monotonic", lambda: 110.0)
+    assert _native_background_due(state) is False
+    monkeypatch.setattr("gate_studio.api.time.monotonic", lambda: 116.0)
+    assert _native_background_due(state) is True
+
+    state.config.settings.live_marks = True
+    assert _native_background_due(state) is False
+
+
+def test_a_scheduled_redraw_resumes_text_pushes_before_a_fresh_install(
+    client: TestClient, monkeypatch
+) -> None:
+    """Apply installs a plate the Gate has never fetched, so its text hold stays
+    the full 6 s; a timer redraw replaces a plate already on the panel and must
+    not freeze the numbers for two fifths of a 15 s cadence."""
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.config.settings.live_marks = False
+    state.config.settings.artwork_refresh = 15
+    state.applied_theme.panels[0].layers = [
+        Layer(kind="metric", metric="cpu_percent", widget="gauge")
+    ]
+
+    class Transport:
+        def clear_text(self, *args, **kwargs):  # noqa: ANN002, ANN003 - test double
+            return {}
+
+        def send_item_list(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            return {}
+
+    monkeypatch.setattr(state, "transport", lambda: Transport())
+    monkeypatch.setattr(
+        "gate_studio.api._background_url",
+        lambda *args, **kwargs: "http://127.0.0.1:8765/media/native.gif",  # noqa: ARG005
+    )
+
+    state._next_push = 0.0
+    assert _setup_native(state, state.applied_theme, [0]) is True
+    assert state._next_push - time.monotonic() > 4.0
+
+    state.native_layouts = {}
+    state._next_push = 0.0
+    assert _setup_native(state, state.applied_theme, [0], scheduled=True) is True
+    assert 0.5 < state._next_push - time.monotonic() < 4.0
+
+
+def test_apply_sets_up_static_labels_as_native_items(
+    client: TestClient, monkeypatch
+) -> None:
+    """A static label in a native theme must still reach the Gate, as text."""
+    state = client.app.state.gate
+    state.config.settings.native_stats = True
+    state.config.settings.allow_lan = True
+    state.config.settings.smooth_live = False
     state.last_error = None
     theme = client.get("/api/theme").json()["theme"]
     theme["panels"][0]["layers"] = [
@@ -496,9 +790,13 @@ def test_apply_pushes_static_panels_alongside_native(
         {"kind": "text", "text": "STATIC", "source": "static"}
     ]
     pushed: list[int] = []
+    setups: list[list[int]] = []
 
     def fake_setup(state, theme, panels):
-        state.last_replies = [{"panel": 1, "ok": True, "native": True}]
+        setups.append(list(panels))
+        state.last_replies = [
+            {"panel": panel, "ok": True, "native": True} for panel in panels
+        ]
         return True
 
     def fake_push(state, panels, images):
@@ -513,8 +811,10 @@ def test_apply_pushes_static_panels_alongside_native(
     )
 
     assert response.status_code == 200
-    assert pushed == [2]
-    assert {item["panel"] for item in response.json()["results"]} == {1, 2}
+    # Static labels are native text items now, so no panel needs a JPEG.
+    assert setups == [[0, 1, 2]]
+    assert pushed == []
+    assert {item["panel"] for item in response.json()["results"]} == {0, 1, 2}
 
 
 def test_resuming_a_paused_panel_keeps_others_and_is_reinstalled(
@@ -636,15 +936,6 @@ def test_external_watch_settings_round_trip(client: TestClient) -> None:
     stored = client.get("/api/config").json()["settings"]
     assert stored["external_watch"] is False
     assert stored["external_check_interval"] == 12
-
-
-def test_artwork_refresh_can_be_turned_off(client: TestClient) -> None:
-    """Zero means a fixed image, so the Gate never shows its Loading screen."""
-    body = client.put("/api/config/settings", json={"artwork_refresh": 0}).json()
-    assert body["settings"]["artwork_refresh"] == 0
-    assert client.get("/api/config").json()["settings"]["artwork_refresh"] == 0
-    assert client.put("/api/config/settings", json={"artwork_refresh": 45}).status_code == 200
-    assert client.get("/api/config").json()["settings"]["artwork_refresh"] == 45
 
 
 def test_saved_theme_round_trip(client: TestClient, store: ConfigStore) -> None:
@@ -1017,6 +1308,7 @@ def test_update_check_endpoint(client: TestClient, monkeypatch) -> None:
         download_size=1234,
         notes="Fixes",
         tag="v0.2.2",
+        sac_ready=True,
     )
     monkeypatch.setattr("gate_studio.api.check_for_update", lambda: info)
 
@@ -1024,6 +1316,7 @@ def test_update_check_endpoint(client: TestClient, monkeypatch) -> None:
     assert body["available"] is True
     assert body["latest_version"] == "0.2.2"
     assert body["can_install"] is True
+    assert body["sac_ready"] is True
 
 
 def test_update_install_downloads_and_schedules_a_restart(client: TestClient, monkeypatch) -> None:
@@ -1039,6 +1332,7 @@ def test_update_install_downloads_and_schedules_a_restart(client: TestClient, mo
         download_size=1234,
         notes=None,
         tag="v0.2.2",
+        sac_ready=True,
     )
     called: dict[str, object] = {}
     monkeypatch.setattr("gate_studio.api.check_for_update", lambda: info)
@@ -1057,6 +1351,26 @@ def test_update_install_downloads_and_schedules_a_restart(client: TestClient, mo
     assert response.json() == {"started": True, "version": "0.2.2"}
     assert called["exit"] is True
     assert str(called["download"]).endswith("updates")
+    assert called["options"]["sac_ready"] is True  # type: ignore[index]
+
+
+def test_update_install_refuses_sac_early_before_downloading(
+    client: TestClient, monkeypatch
+) -> None:
+    info = _update_info(sac_ready=False)
+    monkeypatch.setattr("gate_studio.api.check_for_update", lambda: info)
+    monkeypatch.setattr("gate_studio.api.smart_app_control_state", lambda: "on")
+    downloaded: list[object] = []
+    monkeypatch.setattr(
+        "gate_studio.api.download_update",
+        lambda *args, **kwargs: downloaded.append(args),
+    )
+
+    response = client.post("/api/update/install")
+
+    assert response.status_code == 409
+    assert "Smart App Control" in response.json()["detail"]
+    assert downloaded == []
 
 
 def test_update_install_rejects_an_already_current_app(client: TestClient, monkeypatch) -> None:
@@ -1510,6 +1824,7 @@ def _update_info(**overrides: object) -> UpdateInfo:
         "download_size": 3,
         "notes": None,
         "tag": "v0.2.40",
+        "sac_ready": False,
     }
     values.update(overrides)
     return UpdateInfo(**values)  # type: ignore[arg-type]
@@ -1541,6 +1856,16 @@ def test_update_status_without_a_log(client: TestClient) -> None:
     assert body["log"] == []
     assert body["pending"] is None
     assert body["install_pending"] is None
+
+
+def test_update_status_reports_smart_app_control(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("gate_studio.api.smart_app_control_state", lambda: "on")
+
+    body = client.get("/api/update/status").json()
+
+    assert body["smart_app_control"] == "on"
 
 
 def test_update_status_reports_a_pending_install(

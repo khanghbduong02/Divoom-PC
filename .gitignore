@@ -4,7 +4,14 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
-build/
+build/*
+server/build/
+!build/signed_build.py
+!build/sign-batch.ps1
+!build/sac-status.ps1
+!build/publish_release.py
+!build/release-notes-0.2.42.md
+!build/release-notes-0.2.51.md
 dist/
 
 # Node / UI

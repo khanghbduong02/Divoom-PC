@@ -104,27 +104,36 @@ export default function Help({ open, onClose }: Props) {
               Fahrenheit from Settings.
             </p>
             <p className="hint">
-              With <strong>Native sensor updates</strong> on, temperatures, percentages, clocks and
-              dates refresh with every reading, and a gauge&apos;s value does too. Gauge rings, bar
-              fills and graph lines are drawn into the background and redraw on the interval set in
-              Settings (one minute by default, or only when you press Apply, in which case those
-              shapes stay still while temperatures, percentages, clocks and dates keep updating;
-              starting the app, a reconnect, a resumed panel or a settings change still redraws
-              once). The Gate shows its Loading screen while it fetches the new image, so a longer
-              interval means fewer flashes. Every native panel&apos;s picture is also re-installed
-              every ten minutes as a safety net; choose <strong>Only when I press Apply</strong> to
-              stop all automatic reloads. Temperatures keep a real °C or °F: the degree and unit
-              are drawn into the panel&apos;s picture, while the number updates like the other
-              readings. Changing the unit in Settings redraws the temperature panels once so their
-              new suffix can be fetched; the other panels stay as they are. The Gate draws live
-              numbers with its own font, so their digit shapes can differ slightly from the editor;
-              turn native updates off for pixel-identical frames, which reload the panel on each
-              update.
+              The Gate paints the editor&apos;s own rendering — the same pixels the preview
+              shows — as one 128×128 frame, and pushes a fresh frame every few seconds
+              (three by default). A single frame paints in place without a download, so the
+              graphs keep the editor&apos;s lines, sweeps and fills and the panel never shows
+              its Loading screen; the numbers, temperatures and clocks ride in the same
+              frame.{" "}
+              <strong>Settings → Live charts</strong> also offers{" "}
+              <strong>Text marks</strong>, which keeps one picture and moves the charts as
+              device text — a gauge marker on its ring, a bar fill, and the graph as nine rows
+              of cells; that uses no bandwidth, but the device font has no solid block, so it
+              reads as characters — and <strong>Classic picture</strong>, which reloads a
+              hosted picture on the interval picked in Settings and shows Loading each time.
+              The Gate cannot draw a vector line as text, so a text graph is always built
+              from cells. Press{" "}
+              <strong>Apply</strong> to rebuild the plate after layout, colour or background
+              changes. The Gate&apos;s local widget types are time, date, temperature, weather,
+              noise, custom text and URL text only; none of them draws a shape. An animated
+              plate plus native text is not supported by the Gate: it can put the panel into two
+              rendering modes and leave it on Loading.
+              In the text and classic styles, if the Gate cannot fetch the plate, its device
+              reply is shown in Troubleshooting and the Gate may sit on Loading until it can
+              reach this PC; the app keeps its native layout rather than pushing frames, so
+              the readings stay live without a repaint. The final offline update at shutdown,
+              sleep or quit is one more frame, so it does not show Loading.
             </p>
             <p className="hint">
-              A panel background can be a PNG, JPEG or animated GIF. GIFs loop on the Gate
-              through the native background path, so they do not re-upload every frame;
-              convert a short video to GIF first. The PC must stay on while the GIF plays.
+              A panel background can be a PNG, JPEG or animated GIF. In native mode the plate
+              uses the first frame of an animated GIF: playing the animation while native text
+              updates is the combination that leaves the Gate on Loading. The PC must stay on
+              while the Gate fetches the plate.
             </p>
             <p className="hint">
               If you change a screen from the Divoom app, Gate Theme Studio notices within a few
@@ -152,9 +161,9 @@ export default function Help({ open, onClose }: Props) {
           <section className="step">
             <h3>Use it from your phone</h3>
             <p>
-              Turn on <em>Settings → Let other devices on my network open the editor</em> and restart
-              the app. It then prints a phone address; open that link on a device on the same Wi-Fi.
-              The link includes a key, so treat it like a password.
+              The app listens on your local network and prints a phone address at startup. Open that
+              link on a device on the same Wi-Fi. The link includes a key, so treat it like a
+              password and only use it on a network you trust.
             </p>
             <div className="inline-row">
               <button type="button" className="button-small" onClick={() => void copyLink()}>

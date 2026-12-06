@@ -18,7 +18,14 @@ from pathlib import Path
 from PIL import Image
 
 from .config import ConfigStore
-from .models import MAX_NATIVE_ITEMS, Layer, Panel, is_native_layer
+from .models import (
+    BAKED_WIDGETS,
+    MAX_NATIVE_ITEMS,
+    SAFE_NATIVE_ITEMS,
+    Layer,
+    Panel,
+    is_native_layer,
+)
 from .render import font as glyphs, widgets
 from .units import is_temperature
 
@@ -34,6 +41,13 @@ class NativePanel:
     digest: str = ""
     #: monotonic clock when this artwork was last installed on the device
     installed_at: float = 0.0
+    #: monotonic clock when the chart redraw timer last ran.  Separate from
+    #: ``installed_at``: an unchanged plate (identical pixels) restarts the
+    #: redraw timer without resetting the safety re-install timer.
+    redraw_at: float = 0.0
+    #: wall-clock install time; a later plate fetch means the Gate reloaded
+    #: the background and may have lost the item layout
+    installed_wall: float = 0.0
 
 
 def dynamic_layers(panel: Panel) -> list[tuple[int, Layer]]:
@@ -42,7 +56,8 @@ def dynamic_layers(panel: Panel) -> list[tuple[int, Layer]]:
     That includes metric numbers, including temperatures, and gauge values:
     the ring stays in the artwork, the number inside it is an item.  A
     temperature's degree and unit are artwork, so only its number is live.
-    Static labels, bars and line graphs are artwork only.
+    ``_add_marks`` adds a live gauge marker, bar fill and line dashes; the
+    rings, fills' tracks and line tracks stay in the artwork.
     """
     return [
         (index, layer)
@@ -58,17 +73,18 @@ def dynamic_layers(panel: Panel) -> list[tuple[int, Layer]]:
 def snapshot_layers(panel: Panel) -> list[Layer]:
     """Visible metric widgets that stay baked into the hosted artwork.
 
-    Bars, gauge rings and history graphs are pixels, so they only change when
-    the background is re-rendered.  A gauge's value is a live item on top of
-    that ring.  A temperature's number is live too; its degree and unit are
-    baked alongside the ring or text box, because no Gate font has a ° glyph.
+    Bars, gauge rings and history graphs are pixels, so only the background
+    re-render changes their tracks.  With live marks on, the gauge marker,
+    bar fill and line series are text items on top of those tracks; with marks
+    off they are baked into the picture.  A temperature's number is always
+    live; its degree and unit are baked, because no Gate font has a ° glyph.
     """
     return [
         layer
         for layer in panel.layers
         if layer.visible
         and layer.kind == "metric"
-        and layer.widget in ("bar", "gauge", "line")
+        and layer.widget in BAKED_WIDGETS
     ]
 
 
@@ -175,20 +191,248 @@ def _font_for(layer: Layer) -> int:
     return 80
 
 
+#: A history mark is a single dash.  A 7x9 dash reads as a line segment on
+#: the pixel display; the glyph sits mid-cell, hence the -4 offset.
+_DOT_FONT = 42
+_DOT_ADVANCE = 7
+_DOT_HEIGHT = 9
+_DOT_OFFSET_X = widgets.DASH_HALF_WIDTH
+_DOT_OFFSET_Y = widgets.DASH_ROW
+
+
+def _take_id(used: set[int], ceiling: int) -> int | None:
+    """Next free device ``TextId``, or None when the list is full."""
+    for candidate in range(1, ceiling + 1):
+        if candidate not in used:
+            used.add(candidate)
+            return candidate
+    return None
+
+
+def _dot_item(text_id: int, x: float, y: float, color: str) -> dict[str, object]:
+    """One live dash at panel pixel (x, y)."""
+    return {
+        "TextId": text_id,
+        "type": 22,
+        "x": round(x) - _DOT_OFFSET_X,
+        "y": round(y) - _DOT_OFFSET_Y,
+        "dir": 0,
+        "font": _DOT_FONT,
+        "TextWidth": _DOT_ADVANCE + 1,
+        "Textheight": _DOT_HEIGHT + 7,
+        "TextString": "-",
+        "speed": 0,
+        "align": 1,
+        "color": color,
+    }
+
+
+def _row_item(
+    text_id: int, x: float, y: float, text: str, color: str
+) -> dict[str, object]:
+    """One row of the live area: a run of solid cells carried by one item.
+
+    A text item is a string, so a whole horizontal run of the chart costs the
+    same one item a single dash used to.  Font 80 is the Gate's 5x7 face (the
+    one a bar fill uses), so a ``#`` fills its cell and the rows overlap at
+    the chart's row pitch, which is what makes the fill solid instead of a
+    row of characters.  ``TextWidth`` is the exact run so nothing is scaled
+    or clipped.  ``y`` is the cell's centre.
+    """
+    return {
+        "TextId": text_id,
+        "type": 22,
+        # A row starts at the chart's own edge, so it does not take the
+        # half-cell offset a single centred mark needs.
+        "x": round(x),
+        "y": round(y) - widgets.LINE_BLOCK_HEIGHT // 2,
+        "dir": 0,
+        "font": 80,
+        "TextWidth": min(128, max(1, len(text)) * widgets.LINE_CELL),
+        "Textheight": widgets.BAR_HEIGHT + 9,
+        "TextString": text or " ",
+        "speed": 0,
+        "align": 0,
+        "color": color,
+    }
+
+
+def _blank_item(text_id: int, x: float, y: float) -> dict[str, object]:
+    """An invisible item that keeps a mark's id stable when it has no value.
+
+    Without it an empty history would leave the previous dashes on the Gate
+    until the next Apply, because an empty item list is not accepted by the
+    device.
+    """
+    return {
+        "TextId": text_id,
+        "type": 22,
+        "x": round(x),
+        "y": round(y),
+        "dir": 0,
+        "font": 4,
+        "TextWidth": 1,
+        "Textheight": 16,
+        "TextString": " ",
+        "speed": 0,
+        "align": 1,
+        "color": "#000000",
+    }
+
+
+def setup_dummy(panel: Panel, variant: str, text_id: int = 1) -> dict[str, object]:
+    """The throwaway first item required with a ``BackgroudGif``.
+
+    The firmware drops the first item when a background is present, but it
+    must be counted first: keep it non-empty and coloured like the panel so it
+    stays invisible if it survives.  The variant changes its text so a
+    firmware that skips an unchanged list cannot keep the previous background.
+    """
+    return {
+        "TextId": text_id,
+        "type": 22,
+        "x": 0,
+        "y": 0,
+        "dir": 0,
+        "font": 4,
+        "TextWidth": 1,
+        "Textheight": 16,
+        "TextString": "." + variant[:4],
+        "speed": 0,
+        "align": 1,
+        "color": panel.background.color,
+    }
+
+
+def _gauge_item(
+    layer: Layer, value: float | None, text_id: int
+) -> dict[str, object]:
+    """A live dash on the gauge ring at the current value."""
+    point = widgets.gauge_point(layer, value)
+    if point is None:
+        return _blank_item(
+            text_id, layer.x + layer.w / 2, layer.y + layer.h / 2
+        )
+    x, y = point
+    return _dot_item(text_id, x, y, layer.color)
+
+
+def _bar_item(
+    layer: Layer, value: float | None, text_id: int
+) -> dict[str, object]:
+    """A live run of 5x7 ``#`` cells for a bar's fill."""
+    cells = widgets.bar_fill_cells(layer, value)
+    if cells <= 0:
+        return _blank_item(text_id, layer.x, layer.y + layer.h / 2)
+    y = layer.y + max(0, (layer.h - widgets.BAR_HEIGHT) // 2)
+    # Font 80 is the 5x7 face, so its 5 px advance matches BAR_CELL.  The 7x9
+    # dot face would need a wider box and clip the run against the bar.
+    return {
+        "TextId": text_id,
+        "type": 22,
+        "x": layer.x,
+        "y": y,
+        "dir": 0,
+        "font": 80,
+        "TextWidth": cells * widgets.BAR_CELL,
+        "Textheight": widgets.BAR_HEIGHT + 9,
+        "TextString": "#" * cells,
+        "speed": 0,
+        "align": 0,
+        "color": layer.color,
+    }
+
+
+def _add_marks(
+    panel: Panel,
+    values: dict[str, float | None],
+    now: datetime,
+    temperature_unit: str,
+    history: dict[str, list[tuple[float, float | None]]] | None,
+    items: list[dict[str, object]],
+) -> None:
+    """Append the live gauge, bar and line marks for a panel.
+
+    Gauge rings, bar tracks and line tracks are baked; these items are what
+    move on every flash-free text push.  One id is kept free for the
+    throwaway first item a ``NewFlag: 1`` setup needs, and the marks share
+    whatever is left of :data:`SAFE_NATIVE_ITEMS` after the values: the Gate
+    stops answering and reboots once a panel's list passes about thirty, so
+    widening two charts must not push the list over that line.
+    """
+    used = {int(item["TextId"]) for item in items}
+    ceiling = MAX_NATIVE_ITEMS - 1
+    lines: list[Layer] = []
+    for layer in panel.layers:
+        if not layer.visible or layer.kind != "metric":
+            continue
+        if layer.widget in ("gauge", "bar"):
+            text_id = _take_id(used, ceiling)
+            if text_id is None:
+                return
+            value = values.get(layer.metric)
+            if layer.widget == "gauge":
+                items.append(_gauge_item(layer, value, text_id))
+            else:
+                items.append(_bar_item(layer, value, text_id))
+            continue
+        if layer.widget == "line":
+            lines.append(layer)
+    if not lines:
+        return
+    # Values and gauge markers are already in ``items``; the throwaway slot is
+    # reserved here too, so a plain update fits the same list a setup sends.
+    budget = max(0, SAFE_NATIVE_ITEMS - 1 - len(items))
+    share = budget // len(lines)
+    for layer in lines:
+        limit = min(widgets.line_mark_limit(layer), share)
+        if limit < 2:
+            # No room for a readable line: keep the baked track instead of
+            # spending the last ids on a single dash.
+            continue
+        cutoff = now.timestamp() - max(1, layer.history_minutes) * 60
+        samples = [
+            (stamp, item)
+            for stamp, item in (history or {}).get(layer.metric, [])
+            if stamp >= cutoff
+        ]
+        points = widgets.line_points(layer, samples, temperature_unit)
+        # One row of the filled area per item: a chart that used to spend an
+        # item on every single mark now spends the same items on a grid of
+        # cells, so the area is solid instead of sampled at nine points.  The
+        # rows and their y positions come from one helper so the editor
+        # preview and the device push cannot disagree about the geometry.
+        rows = widgets.line_rows(layer, points, limit)
+        # Always use the same number of slots: without the padding a shrinking
+        # history would shift later ids and leave old rows.
+        for left, row_y, text in rows:
+            text_id = _take_id(used, ceiling)
+            if text_id is None:
+                return
+            items.append(_row_item(text_id, left, row_y, text, layer.color))
+
+
 def build_items(
     panel: Panel,
     values: dict[str, float | None],
     now: datetime,
     temperature_unit: str = "c",
+    history: dict[str, list[tuple[float, float | None]]] | None = None,
+    marks: bool = True,
 ) -> list[dict[str, object]]:
     """Build the dynamic ``ItemList`` for one panel.
 
-    Labels, gauge rings, bars and graphs stay in the background.  Numbers,
-    temperatures, gauge values, clocks and dates are items, so changing them
-    does not reload the screen.
+    Labels and chart tracks stay in the background.  Numbers, temperatures,
+    gauge values, clocks, dates, gauge markers, bar fills and line-history
+    dots are items, so changing them does not reload the screen.
     """
     items: list[dict[str, object]] = []
     for index, layer in dynamic_layers(panel):
+        if len(items) >= SAFE_NATIVE_ITEMS - 1:
+            # The Gate rebooted with 39- and 33-item lists.  A panel with this
+            # many layers keeps its first values and gives up the rest rather
+            # than pushing the list over the line.
+            break
         text_id = index + 1
         if text_id > MAX_NATIVE_ITEMS:
             continue
@@ -274,6 +518,8 @@ def build_items(
                 "color": layer.color,
             }
         )
+    if marks:
+        _add_marks(panel, values, now, temperature_unit, history, items)
     return items
 
 
@@ -292,6 +538,8 @@ def setup_items(
     now: datetime,
     temperature_unit: str = "c",
     variant: str = "",
+    history: dict[str, list[tuple[float, float | None]]] | None = None,
+    marks: bool = True,
 ) -> list[dict[str, object]]:
     """Items for a ``NewFlag: 1`` setup call, with the required throwaway first item.
 
@@ -301,31 +549,35 @@ def setup_items(
     item list: a firmware that skips an unchanged list would then keep showing
     the old background.
     """
-    items = build_items(panel, values, now, temperature_unit)
+    items = build_items(
+        panel, values, now, temperature_unit, history=history, marks=marks
+    )
     # A panel with no live text (only baked gauges/labels) still needs one item
     # in the list for the firmware to accept the background.  The dummy is the
     # throwaway first item required with ``BackgroudGif``; it never renders.
+    # ``build_items`` already stops at the safe ceiling, so the dummy only
+    # fills the reserved slot; the hard 39-item limit stays a backstop.
+    if len(items) >= SAFE_NATIVE_ITEMS:
+        items = items[: SAFE_NATIVE_ITEMS - 1]
     used = {int(item["TextId"]) for item in items}
     dummy_id = next((value for value in range(1, 40) if value not in used), None)
     if dummy_id is None:
         return items
-    dummy = {
-        "TextId": dummy_id,
-        "type": 22,
-        "x": 0,
-        "y": 0,
-        "dir": 0,
-        "font": 4,
-        "TextWidth": 1,
-        "Textheight": 16,
-        # Non-empty so the firmware really counts it as the throwaway first
-        # item; the colour makes it invisible if it is not dropped.
-        "TextString": "." + variant[:4],
-        "speed": 0,
-        "align": 1,
-        "color": panel.background.color,
-    }
-    return [dummy, *items]
+    return [setup_dummy(panel, variant, dummy_id), *items]
+
+
+def to_device_gif(source: Image.Image) -> Image.Image:
+    """Convert a panel image to a device-safe GIF frame.
+
+    The Times Gate treats GIF palette index 0 as transparent, so index 0 is
+    replaced by an unused sentinel and the rendered colours start at index 1.
+    """
+    paletted = source.convert("RGB").quantize(colors=255)
+    source_palette = (list(paletted.getpalette() or []) + [0] * 768)[:765]
+    output = Image.new("P", paletted.size)
+    output.putpalette([1, 2, 3, *source_palette])
+    output.putdata([index + 1 for index in paletted.getdata()])
+    return output
 
 
 def save_background(
@@ -349,15 +601,7 @@ def save_background(
     if not images:
         raise ValueError("background has no frames")
 
-    def frame(source: Image.Image) -> Image.Image:
-        paletted = source.convert("RGB").quantize(colors=255)
-        source_palette = (list(paletted.getpalette() or []) + [0] * 768)[:765]
-        output = Image.new("P", paletted.size)
-        output.putpalette([1, 2, 3, *source_palette])
-        output.putdata([index + 1 for index in paletted.getdata()])
-        return output
-
-    frames = [frame(item) for item in images]
+    frames = [to_device_gif(item) for item in images]
     delays = (durations or [100] * len(frames))[: len(frames)]
     if len(delays) < len(frames):
         delays += [delays[-1] if delays else 100] * (len(frames) - len(delays))

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from typing import Literal
 from contextlib import asynccontextmanager
@@ -47,7 +48,11 @@ from .device import (
 from .device.discovery import local_prefixes
 from .library import SavedLibrary
 from .models import (
+    CHART_PLATE_SECONDS,
     MAX_NATIVE_ITEMS,
+    MIN_ARTWORK_REFRESH,
+    MIN_SMOOTH_REFRESH,
+    SMOOTH_SECONDS,
     AppConfig,
     AppSettings,
     Background,
@@ -55,6 +60,8 @@ from .models import (
     Panel,
     PausedPanel,
     Theme,
+    artwork_interval,
+    smooth_interval,
     is_native_layer,
 )
 from .units import is_temperature
@@ -64,6 +71,7 @@ from .native import (
     frames_digest,
     prune_backgrounds,
     save_background,
+
     setup_items,
     snapshot_layers,
 )
@@ -88,6 +96,7 @@ from .update import (
     read_update_log,
     running_from_update_folder,
     schedule_app_exit,
+    smart_app_control_state,
     update_log_path,
 )
 
@@ -97,6 +106,11 @@ log = logging.getLogger(__name__)
 #: cache. The Times Gate starts showing "Loading" again after roughly 100
 #: frames in one PicID sequence, so reset with a safety margin below that.
 #: Resetting every 32 frames (the old behavior) made the loading flash too often.
+#: How often the overlay is cleared before a frame, as a guard against an item
+#: list the external watcher did not see.  A clear can briefly show the device's
+#: own face, so this is a safety net, not a refresh.
+SMOOTH_CLEAR_EVERY = 300.0
+
 PIC_RESET_EVERY = 80
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -152,7 +166,30 @@ class AppState:
         self.last_error: dict[str, object] | None = None
         #: native item-list layouts currently installed on the device
         self.native_layouts: dict[int, NativePanel] = {}
-        #: when the hosted artwork (gauge rings, bars and graphs) was refreshed
+        #: evidence that the Gate actually fetched a hosted native plate
+        self.native_fetches = 0
+        self.native_last_fetch: dict[str, object] | None = None
+        self.native_last_fetch_by_panel: dict[int, dict[str, object]] = {}
+        #: plate fetches since the last install; two mean a real re-fetch
+        self.native_post_install_fetches: dict[int, int] = {}
+        #: when a re-fetch was last handled per panel and its current backoff
+        self.native_recovered_at: dict[int, float] = {}
+        self.native_recovery_backoff: dict[int, float] = {}
+        self.native_recoveries = 0
+        #: first time a line panel asked for more history; bounds that wait
+        self.line_wait_since: dict[int, float] = {}
+        #: panels whose requested plate is not installed yet (line history)
+        self.native_pending: set[int] = set()
+        #: panels whose old plate was kept because their line history is short
+        self.native_stale: set[int] = set()
+        #: the pixels last pushed per panel, so an idle panel is not rewritten
+        self.smooth_hashes: dict[int, bytes] = {}
+        self.smooth_due: float = 0.0
+        self.smooth_frames: int = 0
+        #: last overlay clear per panel; a slow safety clear guards against a
+        #: Divoom-app item list appearing after the first frame
+        self.smooth_cleared_at: dict[int, float] = {}
+        #: when the hosted artwork (a text-mark or classic plate) was refreshed
         self.native_setup_at = 0.0
         #: consecutive failed text pushes; a single one must not rebuild panels
         self.native_failures = 0
@@ -266,6 +303,10 @@ class AppState:
         # may have forgotten them while the config was being changed.
         self.last_frames.clear()
         self.native_layouts.clear()
+        self.line_wait_since.clear()
+        self.native_pending.clear()
+        self.native_stale.clear()
+        self.reset_smooth_state()
         self.native_setup_at = 0.0
         self.external_snapshot = None
         self._watch_next = 0.0
@@ -305,10 +346,24 @@ class AppState:
         """
         self.device_online = False
         self.native_layouts.clear()
+        self.line_wait_since.clear()
+        self.native_pending.clear()
+        self.native_stale.clear()
+        self.reset_smooth_state()
         self.native_setup_at = 0.0
         self.last_frames.clear()
         if self.config.settings.restore_on_start:
             self.takeover_pending = True
+
+    def reset_smooth_state(self) -> None:
+        """Forget per-panel frame state after a device change."""
+        self.smooth_cleared_at.clear()
+        self.smooth_hashes.clear()
+        self.smooth_due = 0.0
+
+    def reset_smooth_panel(self, index: int) -> None:
+        self.smooth_cleared_at.pop(index, None)
+        self.smooth_hashes.pop(index, None)
 
     # -- offline display -----------------------------------------------
     def offline_status(self) -> dict[str, object]:
@@ -390,6 +445,11 @@ class AppState:
                 for index in targets
                 if index not in native or bool(snapshot_layers(theme.panels[index]))
             ]
+            # The offline picture owns these panels from now on (whether or not
+            # the push below fits in the shutdown budget), so the next live pass
+            # must repaint them even if the readings are unchanged.
+            for index in raster:
+                self.smooth_hashes.pop(index, None)
             def time_left() -> float:
                 """Never let one request outlast the little time we have."""
                 return min(timeout, max(0.25, deadline - time.monotonic()))
@@ -433,7 +493,7 @@ class AppState:
                 if time.monotonic() >= deadline:
                     complete = False
                     break
-                items = build_items(theme.panels[index], values, now, unit)
+                items = build_items(theme.panels[index], values, now, unit, marks=False)
                 if not items:
                     continue
                 transport.send_item_list(index, items, timeout=time_left())
@@ -478,6 +538,10 @@ class AppState:
         self.offline_since = None
         self.offline_reason = ""
         self._next_push = 0.0
+        # A live pass must repaint the "--" panels even if the readings match
+        # what was on screen before the hold.
+        self.smooth_hashes.clear()
+        self.smooth_due = 0.0
 
     def _offline_transport(self, timeout: float = 2.5) -> DeviceTransport:
         """A short-timeout connection for a push that must finish quickly."""
@@ -635,6 +699,10 @@ class AppState:
                         # it, and the other panels keep updating without a
                         # full reload.
                         self.native_layouts.pop(index, None)
+                        self.line_wait_since.pop(index, None)
+                        self.native_pending.discard(index)
+                        self.native_stale.discard(index)
+                        self.reset_smooth_panel(index)
                         changed = True
                 if changed:
                     self._save_pauses_locked()
@@ -755,15 +823,20 @@ class ApplyPresetRequest(BaseModel):
 class SettingsPatch(BaseModel):
     refresh_interval: float | None = None
     push_interval: float | None = None
-    allow_lan: bool | None = None
     auto_push: bool | None = None
-    native_stats: bool | None = None
     restore_on_start: bool | None = None
     external_watch: bool | None = None
     external_check_interval: float | None = Field(default=None, ge=2, le=60)
     autostart: bool | None = None
     temperature_unit: Literal["c", "f"] | None = None
-    artwork_refresh: int | None = Field(default=None, ge=0, le=3600)
+    #: push the editor's own rendering as a whole-panel frame
+    smooth_live: bool | None = None
+    #: charts travel as device text marks on a fixed plate
+    live_marks: bool | None = None
+    #: seconds between frame pushes, or between classic plate redraws
+    artwork_refresh: int | None = Field(
+        default=None, ge=MIN_SMOOTH_REFRESH, le=3600
+    )
 
 
 class PanelPauseRequest(BaseModel):
@@ -813,24 +886,70 @@ def _edited_panels(theme: Theme) -> list[int]:
     return [index for index, panel in enumerate(theme.panels) if not _is_empty_panel(panel)]
 
 
-def _render_theme(state: AppState, theme: Theme, *, static_only: bool = False) -> list:
-    """Render every panel, giving line layers only the history they ask for."""
+def _native_gif_panel(name: str) -> int | None:
+    """The panel in a ``native-<theme>-<panel>-<hex>.gif`` media name."""
+    parts = name.split("-", 3)
+    if len(parts) != 4 or parts[0] != "native":
+        return None
+    try:
+        panel = int(parts[2])
+    except ValueError:
+        return None
+    return panel if 0 <= panel <= 4 else None
+
+
+def _live_marks_active(state: AppState) -> bool:
+    """Whether charts are drawn as live text marks.
+
+    The gauge marker, bar fill and line series move as items; the plate keeps
+    only each chart's track.  Marks need native mode: without text items and a
+    LAN-fetched background the panel is a plain JPEG, so it keeps the smooth
+    charts.
+    """
+    settings = state.config.settings
+    return bool(
+        not settings.smooth_live
+        and settings.native_stats
+        and settings.allow_lan
+        and settings.live_marks
+    )
+
+
+def _smooth_active(state: AppState) -> bool:
+    """Whether the live whole-panel frame path runs for this configuration.
+
+    Frames travel inside the request, so unlike the hosted plate they do not
+    need the app's LAN server.
+    """
+    settings = state.config.settings
+    return bool(settings.native_stats and settings.smooth_live)
+
+
+def _theme_history(
+    state: AppState, theme: Theme
+) -> dict[str, list[tuple[float, float | None]]]:
+    """History windows for every line layer, shared by artwork and live marks."""
     windows: dict[str, int] = {}
     for panel in theme.panels:
         for layer in panel.layers:
             if layer.kind == "metric" and layer.visible and layer.widget == "line":
                 windows[layer.metric] = max(windows.get(layer.metric, 0), layer.history_minutes)
-    history: dict[str, list[tuple[float, float | None]]] = {}
-    if windows:
-        full = state.collector.history_window(max(windows.values()) * 60)
-        history = {metric: full[metric] for metric in windows if metric in full}
+    if not windows:
+        return {}
+    full = state.collector.history_window(max(windows.values()) * 60)
+    return {metric: full[metric] for metric in windows if metric in full}
+
+
+def _render_theme(state: AppState, theme: Theme, *, static_only: bool = False) -> list:
+    """Render every panel, giving line layers only the history they ask for."""
     return render_all(
         theme,
         state.collector.snapshot(),
         state.store.media_dir,
-        history=history,
+        history=_theme_history(state, theme),
         temperature_unit=state.config.settings.temperature_unit,
         static_only=static_only,
+        live_marks=_live_marks_active(state),
     )
 
 
@@ -838,23 +957,44 @@ def _render_theme_frames(
     state: AppState, theme: Theme, *, static_only: bool = False
 ) -> list[list[tuple]]:
     """Render every panel without collapsing animated GIF backgrounds."""
-    windows: dict[str, int] = {}
-    for panel in theme.panels:
-        for layer in panel.layers:
-            if layer.kind == "metric" and layer.visible and layer.widget == "line":
-                windows[layer.metric] = max(windows.get(layer.metric, 0), layer.history_minutes)
-    history: dict[str, list[tuple[float, float | None]]] = {}
-    if windows:
-        full = state.collector.history_window(max(windows.values()) * 60)
-        history = {metric: full[metric] for metric in windows if metric in full}
     return render_all_frames(
         theme,
         state.collector.snapshot(),
         state.store.media_dir,
-        history=history,
+        history=_theme_history(state, theme),
         temperature_unit=state.config.settings.temperature_unit,
         static_only=static_only,
+        live_marks=_live_marks_active(state),
         max_frames=40,
+    )
+
+
+#: Without live marks a static plate bakes the line graph, so give the
+#: collector a few real samples first.  Installing a blank graph and then
+#: replacing it would flash Loading twice; the previous screen stays for a few
+#: seconds instead.  With live marks the line is an item, so there is no wait.
+CHART_LINE_MIN_SAMPLES = 8
+#: A missing sensor must not block a panel forever: after this long, install
+#: the plate with whatever history exists (the outline and live numbers still
+#: work), and let a later Apply fill in the graph.
+CHART_LINE_WAIT_SECONDS = 30.0
+
+
+def _line_history_ready(
+    panel: Panel, history: dict[str, list[tuple[float, float | None]]]
+) -> bool:
+    """Whether every visible line layer has enough points for a useful plate."""
+    lines = [
+        layer
+        for layer in panel.layers
+        if layer.visible and layer.kind == "metric" and layer.widget == "line"
+    ]
+    if not lines:
+        return True
+    return all(
+        len([value for _stamp, value in history.get(layer.metric, []) if value is not None])
+        >= CHART_LINE_MIN_SAMPLES
+        for layer in lines
     )
 
 
@@ -889,18 +1029,28 @@ def _active_native_panels(state: AppState, theme: Theme, requested: list[int] | 
         if 0 <= index < len(theme.panels)
         and index not in paused
         and not _is_empty_panel(theme.panels[index])
-        and (
-            bool(build_items(theme.panels[index], {}, datetime.now()))
-            or bool(snapshot_layers(theme.panels[index]))
-        )
     ]
 
 
-def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
+#: Seconds to hold text pushes after the plate is installed, so the Gate can
+#: fetch it before an item list arrives.  A first install fetches the whole
+#: plate; a scheduled redraw replaces one the device is already serving, and a
+#: six-second hold there would freeze the numbers for two fifths of a 15 s
+#: cadence.
+FIRST_INSTALL_HOLD = 6.0
+REDRAW_HOLD = 2.5
+
+
+def _setup_native(
+    state: AppState, theme: Theme, panels: list[int], *, scheduled: bool = False
+) -> bool:
     """Install a stable background and native text for ``panels``.
 
     The device fetches the static artwork once via ``BackgroudGif`` and then
     only ``SendHttpItemList`` items change, avoiding repeated JPEG uploads.
+    ``scheduled`` is set only by the timer redraw: the device is already
+    serving this panel's plate, so the text push after it can resume sooner
+    than after a plate the Gate has never fetched (Apply, restart, recovery).
     """
     if not state.config.settings.native_stats:
         return False
@@ -913,11 +1063,12 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
         return False
     values = state.collector.snapshot()
     now = datetime.now()
+    history = _theme_history(state, theme)
     rendered = _render_theme_frames(state, theme, static_only=True)
+    marks = _live_marks_active(state)
     # Applying one panel must not forget the item layouts of the other native
     # panels: they still need their text updates on every push.  Keep only
     # layouts that are still active, so a deleted or paused panel is dropped.
-    target_set = set(targets)
     still_active = set(
         _active_native_panels(
             state, theme, list(range(len(theme.panels)))
@@ -926,13 +1077,46 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
     layouts: dict[int, NativePanel] = {
         index: layout
         for index, layout in state.native_layouts.items()
-        if index not in target_set and index in still_active
+        if index in still_active
     }
+    pending: set[int] = set()
+    kept: set[int] = set()
+    installed_artwork = False
     with state.frame_lock:
         try:
             transport = state.transport()
             for index in targets:
-                frames = rendered[index]
+                # With live marks the plate holds only the graph's track and the
+                # series is sent as text items, so a short history is not baked
+                # as an empty chart: install immediately instead of waiting.
+                if not marks and not _line_history_ready(theme.panels[index], history):
+                    # The line is baked into a still plate.  Wait for a few real
+                    # samples instead of installing a blank graph, then let the
+                    # push loop retry; a later second setup would flash Loading.
+                    # The wait is bounded: a missing sensor must not freeze the
+                    # panel's live text forever.
+                    if index in state.native_layouts:
+                        # An old plate is better than replacing it with a
+                        # blank graph; keep its live text layout while the
+                        # history for a full refresh is still short.  Report
+                        # this separately from the first-install wait: the
+                        # push loop cannot retry it, so Apply must not claim
+                        # it will appear in a few seconds.
+                        kept.add(index)
+                        continue
+                    now_mono = time.monotonic()
+                    since = state.line_wait_since.setdefault(index, now_mono)
+                    if now_mono - since < CHART_LINE_WAIT_SECONDS:
+                        pending.add(index)
+                        continue
+                else:
+                    state.line_wait_since.pop(index, None)
+                # One static frame on purpose.  A GIF background plus a native
+                # item list puts the Gate into two rendering modes at once; the
+                # HACS troubleshooting notes document that combination getting
+                # stuck on Loading.  A static GIF and live text is the proven
+                # hybrid.  Pressing Apply refreshes the baked chart shapes.
+                frames = rendered[index][:1]
                 digest = frames_digest(frames)
                 current = state.native_layouts.get(index)
                 # A text push proves the device accepts items, not that its
@@ -950,7 +1134,13 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
                     # The device already shows these exact pixels.  Re-sending
                     # the artwork would reload the panel for nothing, so keep
                     # the installed background and just refresh the text below.
-                    layouts[index] = current
+                    # Restart the redraw timer: otherwise a plate whose pixels
+                    # did not change (a flat line, a missing sensor) stays due
+                    # forever, and every tick would land here instead of
+                    # sending the live values.
+                    layouts[index] = replace(
+                        current, redraw_at=time.monotonic()
+                    )
                     continue
                 name = save_background(
                     state.store,
@@ -971,8 +1161,24 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
                     now,
                     state.config.settings.temperature_unit,
                     variant=digest[:4],
+                    history=history,
+                    marks=marks,
                 )
                 try:
+                    # The initial fetch after this install is not a re-fetch.
+                    # Reset before sending so it is counted if it arrives while
+                    # the request is in flight.
+                    state.native_post_install_fetches[index] = 0
+                    # Recover a panel left in the old item-list/GIF mode, but
+                    # only when there is no live layout to protect.  Clearing
+                    # an existing panel first would blank its text if the
+                    # setup below failed.  A first install has nothing to
+                    # lose and is the path that can be stuck on Loading.
+                    if current is None:
+                        clear = getattr(transport, "clear_text", None)
+                        if clear is not None:
+                            with contextlib.suppress(DeviceError):
+                                clear(index)
                     transport.send_item_list(
                         index,
                         items,
@@ -987,6 +1193,7 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
                     with contextlib.suppress(OSError):
                         state.store.media_path(name).unlink()
                     raise
+                installed_artwork = True
                 # The device accepted the new artwork, so the old file it may
                 # still have cached can go.
                 prune_backgrounds(state.store, theme.id, index, name)
@@ -995,6 +1202,8 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
                     background_name=name,
                     digest=digest,
                     installed_at=time.monotonic(),
+                    redraw_at=time.monotonic(),
+                    installed_wall=time.time(),
                 )
                 # The log shows exactly which values the device received, so a
                 # real session proves the artwork carries no stale numbers.
@@ -1007,12 +1216,40 @@ def _setup_native(state: AppState, theme: Theme, panels: list[int]) -> bool:
                 )
         except DeviceError as exc:
             state.last_error = exc.as_dict()
-            state.native_layouts.clear()
+            # Keep every layout that was already live (and any panel whose new
+            # setup succeeded before this failure).  Clearing all of them would
+            # freeze the healthy panels' live text until another Apply.  Their
+            # redraw timer is bumped too: an unreachable Gate must not make
+            # this loop re-render and rewrite a plate every few seconds.
+            failed_at = time.monotonic()
+            state.native_layouts = {
+                index: (
+                    replace(layout, redraw_at=failed_at)
+                    if index in targets and layout.installed_at > 0
+                    else layout
+                )
+                for index, layout in layouts.items()
+            }
+            state.native_pending.difference_update(targets)
+            state.native_pending.update(pending)
+            state.native_stale.difference_update(targets)
+            state.native_stale.update(kept)
             state.native_setup_at = 0.0
             return False
         state.native_layouts = layouts
+        state.native_pending.difference_update(targets)
+        state.native_pending.update(pending)
+        state.native_stale.difference_update(targets)
+        state.native_stale.update(kept)
         state.native_setup_at = time.monotonic()
         state.last_push_at = time.time()
+        if installed_artwork:
+            # Give the Gate time to fetch and decode the new plate before the
+            # first item list arrives.  A push during that fetch can time out,
+            # and a timeout used to clear the layout and install the plate
+            # again, which is the Loading flash this path exists to avoid.
+            hold = REDRAW_HOLD if scheduled else FIRST_INSTALL_HOLD
+            state._next_push = max(state._next_push, time.monotonic() + hold)
         state.last_error = None
         state.last_replies = [
             {
@@ -1036,13 +1273,24 @@ NATIVE_REINSTALL_SECONDS = 600.0
 #: Gate flash its Loading screen for nothing.  A streak must also last this long
 #: and rebuilds are rate-limited, so one permanently failing panel cannot turn
 #: into a rebuild loop that flashes every few seconds.
-NATIVE_FAILURE_LIMIT = 3
-NATIVE_FAILURE_SECONDS = 8.0
-NATIVE_REBUILD_COOLDOWN = 60.0
+NATIVE_FAILURE_LIMIT = 5
+NATIVE_FAILURE_SECONDS = 20.0
+NATIVE_REBUILD_COOLDOWN = 300.0
+
+#: The initial plate download plus one later fetch is evidence that the Gate
+#: reloaded the background and may have lost the item layout.  Recovery starts
+#: at five minutes and doubles after each one, so a device that re-fetches
+#: periodically cannot turn it into a Loading loop.
+NATIVE_RECOVERY_COOLDOWN = 300.0
+NATIVE_RECOVERY_BACKOFF_MAX = 3600.0
 
 
 def _native_safety_due(state: AppState, index: int) -> bool:
     """Whether an unchanged panel is due for the periodic safety re-install."""
+    if _live_marks_active(state):
+        # A scheduled reload would flash the screen; live text marks prove the
+        # device is alive without touching the picture.
+        return False
     if state.config.settings.artwork_refresh <= 0:
         return False
     layout = state.native_layouts.get(index)
@@ -1054,7 +1302,14 @@ def _native_safety_due(state: AppState, index: int) -> bool:
 
 
 def _native_refresh_panels(state: AppState) -> list[int]:
-    """Active native panels whose artwork contains baked bars, graphs or gauge rings."""
+    """Active native panels whose artwork contains baked tracks or labels.
+
+    With live marks the artwork is only each chart's track, so no value can
+    change it and a scheduled redraw would flash the Loading screen for
+    nothing.
+    """
+    if _live_marks_active(state):
+        return []
     paused = state.paused_indices()
     panels = state.applied_theme.panels
     return [
@@ -1088,17 +1343,85 @@ def _missing_native_panels(state: AppState) -> list[int]:
 
 
 def _native_background_due(state: AppState) -> bool:
-    """Whether a panel with baked bars/graphs or gauge rings needs fresh artwork."""
-    if not state.native_layouts or state.native_setup_at <= 0:
+    """Whether a panel with baked bars/graphs or gauge rings needs fresh artwork.
+
+    Each installed layout carries its own redraw clock.  Reading the last
+    successful setup instead would park a classic chart for the whole safety
+    interval after one failed redraw, which is the frozen-graph symptom this
+    path exists to remove.  ``installed_at`` remains the safety clock, so an
+    unchanged plate (identical pixels) can restart this timer without
+    postponing the periodic re-install.
+    """
+    if not state.native_layouts:
         return False
     interval = state.config.settings.artwork_refresh
     if interval <= 0:
         # Fixed image: only Apply redraws the artwork, so the Gate never shows
         # its Loading screen on its own.
         return False
-    if time.monotonic() - state.native_setup_at < interval:
-        return False
-    return bool(_native_refresh_panels(state))
+    now = time.monotonic()
+    for index in _native_refresh_panels(state):
+        layout = state.native_layouts.get(index)
+        redraw_at = getattr(layout, "redraw_at", 0.0) or getattr(
+            layout, "installed_at", 0.0
+        )
+        if redraw_at > 0 and now - redraw_at >= interval:
+            return True
+    return False
+
+
+def _native_refetch_due(state: AppState) -> list[tuple[int, float]]:
+    """Panels with evidence that the Gate reloaded their installed plate.
+
+    The first fetch after an install is the normal download.  A second fetch
+    for the same layout means the Gate reloaded the background, which can
+    happen on a reboot, wake or a lost screen; its item layout may be gone, so
+    the panel is a candidate for one re-install.  A single stray media probe
+    is not enough.  The recovery backoff starts at five minutes and doubles
+    after each recovery, so a device that re-fetches periodically cannot turn
+    this into a Loading loop.
+    """
+    now = time.time()
+    paused = state.paused_indices()
+    due: list[tuple[int, float]] = []
+    for index, layout in list(state.native_layouts.items()):
+        if index in paused or layout.installed_wall <= 0:
+            continue
+        if state.native_post_install_fetches.get(index, 0) < 2:
+            continue
+        recovered_at = state.native_recovered_at.get(index, 0.0)
+        backoff = state.native_recovery_backoff.get(
+            index, NATIVE_RECOVERY_COOLDOWN
+        )
+        if now - recovered_at < backoff:
+            continue
+        due.append((index, now))
+    return due
+
+
+def _recover_refetched(state: AppState) -> list[int]:
+    """Drop a re-fetched panel's layout so the push loop re-installs it."""
+    due = _native_refetch_due(state)
+    dropped: list[int] = []
+    for index, recovered_at in due:
+        state.native_recovered_at[index] = recovered_at
+        previous = state.native_recovery_backoff.get(
+            index, NATIVE_RECOVERY_COOLDOWN
+        )
+        state.native_recovery_backoff[index] = min(
+            NATIVE_RECOVERY_BACKOFF_MAX,
+            max(NATIVE_RECOVERY_COOLDOWN, previous * 2),
+        )
+        if state.native_layouts.pop(index, None) is not None:
+            dropped.append(index)
+    if dropped:
+        state.native_recoveries += len(dropped)
+        state.native_setup_at = 0.0
+        log.warning(
+            "Gate re-fetched the plate for panel(s) %s; re-installing once",
+            dropped,
+        )
+    return dropped
 
 
 def _panels_showing_temperature(theme: Theme) -> set[int]:
@@ -1217,7 +1540,7 @@ def _refresh_native_background(state: AppState) -> bool:
     """
     due = _native_refresh_panels(state)
     previous = dict(state.native_layouts)
-    if due and _setup_native(state, state.applied_theme, due):
+    if due and _setup_native(state, state.applied_theme, due, scheduled=True):
         # Keep only the text-only layouts that were not part of this refresh;
         # a panel that lost all live text must not linger in the map.
         keep = {
@@ -1235,12 +1558,81 @@ def _refresh_native_background(state: AppState) -> bool:
     return False
 
 
+def _update_smooth(state: AppState, panels: list[int] | None = None) -> bool:
+    """Push the editor's own rendering as a whole-panel frame.
+
+    A single-frame ``Draw/SendHttpGif`` paints a 128x128 JPEG in place on this
+    firmware, so the charts, gauges and numbers are the editor's own pixels and
+    the panel never shows the Loading screen that the picture-fetch paths do.
+    The Gate needs about a second and a half to paint a frame, so the chosen
+    interval is the cadence of the push; a frame whose pixels did not change is
+    skipped instead of rewriting an idle panel.
+    """
+    settings = state.config.settings
+    if not _smooth_active(state):
+        return False
+    if panels is None and time.monotonic() < state.smooth_due:
+        return False
+    theme = state.applied_theme
+    paused = state.paused_indices()
+    candidates = panels if panels is not None else _edited_panels(theme)
+    targets = [index for index in candidates if index not in paused]
+    if not targets:
+        return False
+    sent = 0
+    # The cadence counts from when this pass started, not from when the device
+    # answered: a one-second paint would otherwise stretch 3 s into 4 s.
+    started = time.monotonic()
+    try:
+        transport = state.transport()
+        images = _render_theme(state, theme)
+        for index in targets:
+            if (
+                index not in state.smooth_cleared_at
+                or time.time() - state.smooth_cleared_at[index] >= SMOOTH_CLEAR_EVERY
+            ):
+                # An active item list owns the screen until its overlay is
+                # cleared, and a frame pushed underneath it never paints.
+                transport.clear_text(index)
+                state.smooth_cleared_at[index] = time.time()
+                # The clear may drop the panel to its own face; forgetting the
+                # pushed pixels makes the frame below land in the same pass.
+                state.smooth_hashes.pop(index, None)
+        changed = [
+            index
+            for index in targets
+            if state.smooth_hashes.get(index) != images[index].tobytes()
+        ]
+        if changed:
+            _push(state, changed, images, transport=transport)
+            for index in changed:
+                state.smooth_hashes[index] = images[index].tobytes()
+            sent = len(changed)
+    except DeviceError as exc:
+        # Any panel may be the one that failed mid-push, and a partly painted
+        # screen needs a fresh clear and repaint, so reset every target.
+        for index in targets:
+            state.reset_smooth_panel(index)
+        state.last_error = exc.as_dict()
+        return False
+    if panels is None:
+        state.smooth_due = started + smooth_interval(settings.artwork_refresh)
+    state.last_error = None
+    state.smooth_frames += sent
+    state.last_push_at = time.time()
+    state.last_replies = [
+        {"panel": index, "ok": True, "smooth": True} for index in targets
+    ]
+    return True
+
+
 def _update_native(state: AppState) -> bool:
     """Send the current values as native text items without redrawing panels."""
     if not state.native_layouts:
         return False
     values = state.collector.snapshot()
     now = datetime.now()
+    history = _theme_history(state, state.applied_theme)
     transport = state.transport()
     paused = state.paused_indices()
     try:
@@ -1252,11 +1644,13 @@ def _update_native(state: AppState) -> bool:
                 values,
                 now,
                 state.config.settings.temperature_unit,
+                history=history,
+                marks=_live_marks_active(state),
             )
             if not items:
-                # A panel that only has a bar or graph has no text to update.
-                # Sending an empty list makes the device reject the request,
-                # so leave its background alone.
+                # Nothing visible at all: there is nothing to clear either.  A
+                # chart-only panel is not empty (it sends blank mark slots), and
+                # the device rejects an empty list.
                 continue
             transport.send_item_list(index, items)
     except DeviceError as exc:
@@ -1439,7 +1833,13 @@ def _push_loop(state: AppState) -> None:
             state.resume_external_pauses()
         state.ensure_watcher()
         now = time.monotonic()
-        if now < state._next_push:
+        smooth = _smooth_active(state)
+        if smooth:
+            # The frame cadence is its own clock: gating it on push_interval
+            # would turn a chosen 3 s into 4 s.
+            if now < state.smooth_due:
+                continue
+        elif now < state._next_push:
             continue
         state._next_push = now + settings.push_interval
         try:
@@ -1450,7 +1850,29 @@ def _push_loop(state: AppState) -> None:
                     # frame that was computed before the offline push.
                     continue
                 transport = state.transport()
+                if _smooth_active(state):
+                    if _update_smooth(state):
+                        state.device_online = True
+                        state.takeover_pending = False
+                        _note_native_success(state)
+                        continue
+                    if state.last_error is None:
+                        # Nothing to paint (every panel is paused): look again
+                        # on the normal tick instead of every 0.3 s.
+                        state.smooth_due = time.monotonic() + settings.push_interval
+                    if state.last_error is not None:
+                        state.note_device_offline()
+                        state.maybe_rediscover()
+                        state._next_push = time.monotonic() + max(
+                            3.0, settings.push_interval
+                        )
+                        # The frame clock ignores _next_push, so back it off too
+                        # or a dead device would be retried four times a second.
+                        state.smooth_due = state._next_push
+                    state.last_push_at = time.time()
+                    continue
                 if settings.native_stats and settings.allow_lan:
+                    _recover_refetched(state)
                     if not state.native_layouts:
                         if _setup_native(
                             state,
@@ -1512,12 +1934,13 @@ def _push_loop(state: AppState) -> None:
                             state.last_push_at = time.time()
                             continue
                     if state.native_layouts and _native_background_due(state):
-                        # Bars, graphs and gauge rings are baked into the
-                        # hosted GIF; their shape refreshes on the slower
-                        # artwork interval.  Temperatures and gauge values are
-                        # text items sent on every push.  A no-target no-error
-                        # refresh falls through to normal text updates instead
-                        # of starving them.
+                        # With live marks off, bars, graphs and gauge rings
+                        # are baked into the hosted GIF and refresh on the
+                        # slower artwork interval.  With marks on the plate is
+                        # only tracks (plus labels and temperature units) and
+                        # this path is skipped.  A no-target no-error refresh
+                        # falls through to normal text updates instead of
+                        # starving them.
                         if _refresh_native_background(state):
                             state.device_online = True
                             state.takeover_pending = False
@@ -1715,11 +2138,6 @@ def create_app(
                 # Resume immediately after an offline leave (for example a
                 # cancelled shutdown) instead of waiting out the hold.
                 state.resume_metrics()
-        if patch.native_stats is not None:
-            settings.native_stats = patch.native_stats
-            state.native_layouts.clear()
-            state.native_setup_at = 0.0
-            state.last_error = None
         if patch.restore_on_start is not None:
             settings.restore_on_start = patch.restore_on_start
             state.native_layouts.clear()
@@ -1735,12 +2153,6 @@ def create_app(
             settings.external_check_interval = patch.external_check_interval
             state._watch_next = 0.0
         restart_required = False
-        if patch.allow_lan is not None and patch.allow_lan != settings.allow_lan:
-            settings.allow_lan = patch.allow_lan
-            state.native_layouts.clear()
-            state.native_setup_at = 0.0
-            state.last_error = None
-            restart_required = True
         if patch.temperature_unit is not None:
             if settings.temperature_unit != patch.temperature_unit:
                 settings.temperature_unit = patch.temperature_unit
@@ -1748,13 +2160,73 @@ def create_app(
                 # temperature panel must fetch a new one before the change
                 # shows.  Other panels are not touched.
                 _drop_temperature_layouts(state)
-        if patch.artwork_refresh is not None:
-            settings.artwork_refresh = patch.artwork_refresh
+        if patch.smooth_live is not None:
+            if settings.smooth_live != patch.smooth_live:
+                was_classic = not settings.live_marks
+                settings.smooth_live = patch.smooth_live
+                if patch.smooth_live:
+                    # Frames paint the editor's own pixels, so text marks stand
+                    # down; the config normalizer keeps the same precedence.
+                    settings.live_marks = False
+                    if was_classic:
+                        # A classic plate's stored interval is a redraw gap, not
+                        # a frame cadence: a minute would look frozen.
+                        settings.artwork_refresh = SMOOTH_SECONDS
+                # Whichever path takes over, the panels carry the other style's
+                # pixels, so every one of them has to be rebuilt.
+                with state.frame_lock:
+                    state.native_layouts.clear()
+                    state.native_pending.clear()
+                    state.native_stale.clear()
+                    state.native_setup_at = 0.0
+                state.reset_smooth_state()
+            settings.artwork_refresh = (
+                smooth_interval(settings.artwork_refresh)
+                if settings.smooth_live
+                else artwork_interval(settings.live_marks, settings.artwork_refresh)
+            )
+        # A request that also asks for frames leaves live_marks False: the
+        # config normalizer keeps the same precedence.
+        if patch.live_marks is not None and not patch.smooth_live:
+            if patch.live_marks and settings.smooth_live:
+                # Choosing text marks is explicit; frames must not fight it.
+                settings.smooth_live = False
+                state.reset_smooth_state()
+            if settings.live_marks != patch.live_marks:
+                settings.live_marks = patch.live_marks
+                # The plate's pixels differ between the two styles (a baked
+                # line, sweep and fill versus their tracks), so every native
+                # panel has to be rebuilt before the new choice can show.  Take
+                # the frame lock: an install already in flight writes its own
+                # layout map back at the end of ``_setup_native``.
+                with state.frame_lock:
+                    state.native_layouts.clear()
+                    state.native_pending.clear()
+                    state.native_stale.clear()
+                    state.native_setup_at = 0.0
+            # A classic plate follows the readings by being redrawn; a plate
+            # with live marks is already current and must stay fixed.  Frames
+            # own the interval while they are on.
+            if not settings.smooth_live:
+                settings.artwork_refresh = artwork_interval(
+                    settings.live_marks, settings.artwork_refresh
+                )
+        if patch.artwork_refresh is not None and not settings.live_marks:
+            # How often a plate may reload (or a frame may be pushed) is the
+            # user's trade-off; each path has its own floor.
+            settings.artwork_refresh = (
+                smooth_interval(patch.artwork_refresh)
+                if settings.smooth_live
+                else artwork_interval(False, patch.artwork_refresh)
+            )
         if patch.autostart is not None and (
             settings.autostart != patch.autostart
             or autostart_enabled() != patch.autostart
         ):
             _apply_autostart(state, patch.autostart)
+        # A mode or cadence change is felt now, not on the old clock.
+        state.smooth_due = 0.0
+        state._next_push = 0.0
         state.save()
         return {
             "settings": AppSettings.model_validate(settings.model_dump()).model_dump(),
@@ -1855,6 +2327,7 @@ def create_app(
             "log": read_update_log(store.data_dir),
             "log_path": str(log_path) if log_path else None,
             "pending": pending_download(store.data_dir, __version__),
+            "smart_app_control": smart_app_control_state(),
             **install_state(store.data_dir),
         }
 
@@ -1893,12 +2366,23 @@ def create_app(
         started = False
         try:
             info = _latest_or_error(needs_installer=True)
+            if smart_app_control_state() == "on" and not info.sac_ready:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Windows Smart App Control is on and this update is not "
+                        "a fully signed release, so it was not downloaded. Turn "
+                        "Smart App Control off, or install a release signed by a "
+                        "trusted publisher."
+                    ),
+                )
             new_exe = _download_or_error(info, store.data_dir / "updates")
             try:
                 launch_updater(
                     new_exe,
                     data_dir=store.data_dir / "updates",
                     new_version=info.latest_version,
+                    sac_ready=info.sac_ready,
                 )
             except UpdateError as exc:
                 raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -2140,7 +2624,15 @@ def create_app(
         path = store.media_path(name)
         if not path.exists():
             raise HTTPException(status_code=404, detail="not found")
-        if path.name.startswith("native-"):
+        native_panel = _native_gif_panel(path.name)
+        if native_panel is not None:
+            state.native_fetches += 1
+            fetch = {"name": path.name, "panel": native_panel, "at": time.time()}
+            state.native_last_fetch = fetch
+            state.native_last_fetch_by_panel[native_panel] = fetch
+            state.native_post_install_fetches[native_panel] = (
+                state.native_post_install_fetches.get(native_panel, 0) + 1
+            )
             log.info("native background fetched: %s", path.name)
         return FileResponse(path)
 
@@ -2181,6 +2673,22 @@ def create_app(
         # including from an offline "--" left by a cancelled shutdown.
         state.resume_metrics()
         state.resume_panels(panels)
+        # An explicit Apply owns these screens even if the external watcher has
+        # not seen the Divoom app replace them yet.  Re-clear their old text
+        # overlays before the first frame or item list, or a surviving list can
+        # keep the panel off our picture.
+        for index in panels:
+            state.reset_smooth_panel(index)
+        if _smooth_active(state):
+            with state.frame_lock:
+                updated = _update_smooth(state, panels)
+            if updated:
+                return {"results": state.last_replies, "skipped": skipped}
+            if state.last_error is not None:
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": state.last_error},
+                )
         native_panels = _active_native_panels(state, state.applied_theme, panels)
         if (
             state.config.settings.native_stats
@@ -2207,16 +2715,30 @@ def create_app(
                         state.last_error = exc.as_dict()
                         return _error_response(exc)
                     state.last_replies = [*native_replies, *raster_replies]
+                preparing = bool(state.native_pending & set(native_panels))
+                stale = bool(state.native_stale & set(native_panels))
                 return {
                     "results": state.last_replies,
                     "skipped": skipped,
                     "native": True,
+                    **({"preparing": True} if preparing else {}),
+                    **({"stale": True} if stale else {}),
                 }
             if state.last_error is not None:
                 return JSONResponse(
                     status_code=502,
                     content={"error": state.last_error},
                 )
+            # Native mode owns these screens even while an animated plate is
+            # waiting for its first few history samples.  Falling through to a
+            # JPEG upload would be the Loading path this build removes; the
+            # push loop installs the plate as soon as history is available.
+            return {
+                "results": [],
+                "skipped": skipped,
+                "native": True,
+                "preparing": True,
+            }
         images = _render_theme(state, state.applied_theme)
         try:
             results = _push(state, panels, images)
@@ -2232,6 +2754,37 @@ def create_app(
             "device": state.device_summary(),
             "last_replies": state.last_replies,
             "last_error": state.last_error,
+            "smooth": {
+                "frames": state.smooth_frames,
+                "panels": sorted(state.smooth_hashes),
+                "cadence": smooth_interval(state.config.settings.artwork_refresh),
+            },
+            "native": {
+                "fetches": state.native_fetches,
+                "marks": _live_marks_active(state),
+                "recoveries": state.native_recoveries,
+                "pending": sorted(state.native_pending),
+                "stale": sorted(state.native_stale),
+                "last_fetch": state.native_last_fetch,
+                "awaiting_fetch": sorted(
+                    index
+                    for index, layout in state.native_layouts.items()
+                    if (
+                        state.native_last_fetch_by_panel.get(index) or {}
+                    ).get("name")
+                    != layout.background_name
+                ),
+                "layouts": [
+                    {
+                        "panel": index,
+                        "background": layout.background_name,
+                        "fetched_at": (
+                            state.native_last_fetch_by_panel.get(index) or {}
+                        ).get("at"),
+                    }
+                    for index, layout in state.native_layouts.items()
+                ],
+            },
             "sensors": state.collector.snapshot(),
             "data_dir": str(store.data_dir),
             "auto_push": state.config.settings.auto_push,

@@ -18,6 +18,41 @@ PANEL_SIZE = 128
 THEME_SCHEMA_VERSION = 1
 #: SendHttpItemList accepts text IDs 1..39 on this firmware.
 MAX_NATIVE_ITEMS = 39
+#: Items a panel may carry before the Gate stops answering.  It rebooted with
+#: 33- and 39-item lists, so every push stays below that whatever the chart
+#: widths are; the shipped stats panel lands at 27.
+SAFE_NATIVE_ITEMS = 28
+#: Seconds between redraws of a plate that carries charts.  The Gate cannot
+#: draw a line as a text item, so the editor's own line only exists in the
+#: hosted picture; that picture has to be re-sent for the line to follow the
+#: readings.  A redraw replaces the panel image, while item updates (numbers,
+#: temperatures, clocks) stay flash-free between them.
+CHART_PLATE_SECONDS = 60
+#: Fastest redraw the classic picker offers.  Every redraw makes the Gate fetch
+#: a new picture and show Loading, so this is the trade-off floor, not a
+#: performance limit.
+MIN_ARTWORK_REFRESH = 15
+#: Fastest cadence for the live frame push.  The Gate needs about a second and
+#: a half to paint a 128x128 JPEG, so a faster push only replaces a frame it
+#: has not drawn yet; two seconds is the floor and three is the default.
+MIN_SMOOTH_REFRESH = 2
+SMOOTH_SECONDS = 3
+
+
+def artwork_interval(live_marks: bool, stored: int) -> int:
+    """The redraw interval the settings actually mean.
+
+    Live text marks keep the plate fixed, so their timer is off; a classic
+    plate redraws on the interval the user picked, one minute by default.
+    """
+    if live_marks:
+        return 0
+    return max(MIN_ARTWORK_REFRESH, stored or CHART_PLATE_SECONDS)
+
+
+def smooth_interval(stored: int) -> int:
+    """Seconds between live whole-panel frame pushes."""
+    return max(MIN_SMOOTH_REFRESH, stored or SMOOTH_SECONDS)
 
 #: Metrics the agent can supply. Anything missing renders as ``--``.
 METRICS: tuple[str, ...] = (
@@ -239,20 +274,33 @@ class AppSettings(BaseModel):
     push_interval: float = 2.0
     #: use native text-item updates instead of full JPEG uploads after setup
     native_stats: bool = True
+    #: draw the gauge marker, bar fill and line-history points as text items
+    #: on a fixed plate.  Off by default: the device font has no solid block,
+    #: so a chart made of text always reads as characters.  On it never
+    #: reloads the picture, which suits a slow or crowded panel.
+    live_marks: bool = False
+    #: push the editor's own rendering as a whole-panel frame on
+    #: ``artwork_refresh`` seconds.  A single-frame ``Draw/SendHttpGif`` paints
+    #: in place on this firmware, so the charts, gauges and numbers are the
+    #: editor's pixels with no Loading screen; this is the default.
+    smooth_live: bool = True
     #: take the screens back when the app or the Gate restarts, instead of
     #: leaving them paused because the Divoom app owned them while offline
     restore_on_start: bool = True
     #: pause a panel when the Divoom app changes it, so the two do not fight
     external_watch: bool = True
     external_check_interval: float = 5.0
-    allow_lan: bool = False
+    #: the Gate fetches the hosted plate from this PC over the LAN.  It is an
+    #: invariant now: without it every update falls back to JPEG frames.
+    allow_lan: bool = True
     autostart: bool = True
     #: how temperature readings are shown on the panels
     temperature_unit: Literal["c", "f"] = "c"
-    #: seconds between artwork redraws of gauge rings, bars and graphs; a
-    #: redraw makes the Gate show its own Loading screen while it fetches the
-    #: new image, so 0 keeps the image fixed and only Apply redraws it
-    artwork_refresh: int = 60
+    #: seconds between live frame pushes (smooth mode) or classic plate
+    #: redraws.  Smooth mode uses it as the cadence of the whole-panel frame,
+    #: three seconds by default; the classic plate path is floored at fifteen
+    #: because each of its redraws shows the Gate's Loading screen.
+    artwork_refresh: int = SMOOTH_SECONDS
 
     @field_validator("refresh_interval")
     @classmethod
@@ -262,7 +310,7 @@ class AppSettings(BaseModel):
     @field_validator("push_interval")
     @classmethod
     def _validate_push_interval(cls, value: float) -> float:
-        return max(0.5, min(60.0, value))
+        return max(2.0, min(60.0, value))
 
     @field_validator("external_check_interval")
     @classmethod
@@ -275,7 +323,13 @@ class AppSettings(BaseModel):
         return max(0, min(3600, value))
 
 
-CONFIG_VERSION = 3
+CONFIG_VERSION = 7
+
+#: Metric widgets whose tracks are pixels in the hosted artwork.  Numbers,
+#: temperatures and gauge values are live text items; with live marks the
+#: gauge marker, bar fill and line series are items too, so only the tracks
+#: stay baked.  Without live marks the shapes are baked with the track.
+BAKED_WIDGETS = ("bar", "gauge", "line")
 
 
 class PausedPanel(BaseModel):

@@ -379,6 +379,33 @@ class DeviceTransport:
             payload["BackgroudGif"] = background_gif
         return self._post(payload, timeout=timeout)
 
+    def clear_text(self, panel: int, timeout: float | None = None) -> dict[str, object]:
+        """Drop every text overlay on one screen before a native GIF play.
+
+        An active ``Draw/SendHttpItemList`` layout must be cleared before
+        ``Device/PlayGif``; otherwise the item list keeps polling and the panel
+        can stay on "Loading".  ``TextId: -1`` clears all overlays.
+        """
+        return self._post(
+            {"Command": "Draw/ClearHttpText", "LcdId": lcd_index(panel), "TextId": -1},
+            timeout=timeout,
+        )
+
+    def play_gif(self, panel: int, url: str, timeout: float | None = None) -> dict[str, object]:
+        """Play a hosted GIF on one panel without a full background upload.
+
+        The field is ``FileName``, and this firmware needs it as a one-item
+        list (a bare string is accepted with ``ReturnCode: 0`` but never
+        fetched).  ``GifURL`` is not the field either.
+        """
+        mask = [0] * PANEL_COUNT
+        mask[lcd_index(panel)] = 1
+        return self._post(
+            {"Command": "Device/PlayGif", "LcdArray": mask, "FileName": [url]},
+            timeout=timeout,
+        )
+
+
 
 def probe_endpoint(
     host: str,

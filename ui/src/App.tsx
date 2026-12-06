@@ -752,6 +752,20 @@ export default function App() {
       const reply = await api.send([selectedPanel], theme ?? undefined);
       const bytes = totalSentBytes(reply.results);
       setPausedPanels((current) => current.filter((item) => item.panel !== selectedPanel));
+      if (reply.stale) {
+        setNotice({
+          tone: "info",
+          text: `Kept panel ${selectedPanel + 1}'s existing chart plate because it has less than a minute of history. Its live text is still updating; press Apply again after a minute to refresh the graph.`,
+        });
+        return;
+      }
+      if (reply.preparing) {
+        setNotice({
+          tone: "info",
+          text: `Preparing panel ${selectedPanel + 1}'s chart plate. It will appear on the Gate in a few seconds.`,
+        });
+        return;
+      }
       setNotice({
         tone: "ok",
         text: `Applied panel ${selectedPanel + 1} to the display${bytes > 0 ? `, ${bytes.toLocaleString()} bytes` : ""}.`,
@@ -777,6 +791,24 @@ export default function App() {
       const skipped = reply.skipped ?? [];
       const sentPanels = new Set(reply.results.map((result) => result.panel));
       setPausedPanels((current) => current.filter((item) => !sentPanels.has(item.panel)));
+
+      if (reply.stale) {
+        setNotice({
+          tone: "info",
+          text:
+            "Kept the existing chart plates for panels with less than a minute of history. Their live text is still updating; press Send all again after a minute to refresh the graphs.",
+        });
+        return;
+      }
+
+      if (reply.preparing) {
+        setNotice({
+          tone: "info",
+          text:
+            "Preparing the chart plate. The edited panels will appear on the Gate in a few seconds.",
+        });
+        return;
+      }
 
       if (reply.results.length === 0) {
         setNotice({

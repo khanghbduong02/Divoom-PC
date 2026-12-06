@@ -84,8 +84,8 @@ def test_gauge_sweeps_with_the_value() -> None:
 
 
 def test_native_artwork_keeps_units_but_not_live_numbers() -> None:
-    """The hosted background carries the ring and a temperature's degree/unit,
-    but never the values that travel as live items."""
+    """The hosted background carries the ring, its sweep and a temperature's
+    degree/unit, but never the values that travel as live items."""
     gauge = Layer.metric_layer(
         "ram_percent",
         widget="gauge",
@@ -105,10 +105,19 @@ def test_native_artwork_keeps_units_but_not_live_numbers() -> None:
             if color == (255, 255, 255)
         )
 
-    full = render_panel(panel, {"ram_percent": 50})
-    native = render_panel(panel, {"ram_percent": 50}, static_only=True)
-    assert white(native) > 100  # the ring is still baked
-    assert white(native) < white(full)  # the value is not
+    full = render_panel(panel, {"ram_percent": 50}, live_marks=True)
+    native = render_panel(panel, {"ram_percent": 50}, static_only=True, live_marks=True)
+
+    def track(image: Image.Image) -> int:
+        return sum(
+            count
+            for count, color in image.getcolors(maxcolors=1 << 20) or []
+            if color == (64, 64, 64)
+        )
+
+    assert track(native) > 100  # the ring track is still baked
+    assert white(native) == 0  # the sweep is a live marker, not artwork
+    assert white(full) > 0  # the preview draws the value and its live marker
 
     temperature = Panel(
         background=Background(color="#000000"),
@@ -158,9 +167,9 @@ def test_large_decimal_temperature_is_capped_to_the_decimal_face() -> None:
     assert plan.unit == "°C"
 
 
-def test_static_artwork_is_independent_of_live_values() -> None:
-    """Temperature and percentage items must not change the hosted artwork;
-    the gauge ring is pixels and must."""
+def test_line_artwork_is_independent_of_live_values() -> None:
+    """With live marks a line's series and a gauge's sweep are text, so their
+    values cannot change the hosted artwork; the baked degree/unit still can."""
     panel = Panel(
         background=Background(color="#000000"),
         layers=[
@@ -176,16 +185,21 @@ def test_static_artwork_is_independent_of_live_values() -> None:
 
     def digest(**values: float):
         return frames_digest(
-            render_panel_frames(panel, {**base, **values}, static_only=True)
+            render_panel_frames(
+                panel, {**base, **values}, static_only=True, live_marks=True
+            )
         )
 
     first = digest()
     assert digest(cpu_temp=55.0) == first
     assert digest(cpu_percent=90.0) == first
-    assert digest(ram_percent=60.0) != first
+    # The gauge's marker is an item, so a new reading keeps the same plate.
+    assert digest(ram_percent=60.0) == first
     # The degree/unit is pixels, so changing C to F must redraw the artwork.
     fahrenheit = frames_digest(
-        render_panel_frames(panel, base, static_only=True, temperature_unit="f")
+        render_panel_frames(
+            panel, base, static_only=True, temperature_unit="f", live_marks=True
+        )
     )
     assert fahrenheit != first
 
@@ -314,6 +328,40 @@ def test_line_widget_draws_history_within_its_window() -> None:
     stale = render_panel(panel, {"cpu_percent": 60}, now=now, history={"cpu_percent": old})
     stale_palette = dict((color, count) for count, color in stale.getcolors(maxcolors=1 << 20) or [])
     assert stale_palette.get((0, 255, 0), 0) == 0
+
+
+def test_line_chart_uses_the_old_filled_plot_style() -> None:
+    """Restore the original chart look: a Track-colour plot with a 1 px line."""
+    layer = Layer.metric_layer(
+        "cpu_percent",
+        widget="line",
+        x=0,
+        y=0,
+        w=64,
+        h=32,
+        color="#FFFFFF",
+        track_color="#FF0000",
+    )
+    panel = Panel(background=Background(color="#000000"), layers=[layer])
+    now = datetime(2026, 1, 1, 12, 0, 0)
+    samples = [(now.timestamp() - 60, 50.0), (now.timestamp(), 50.0)]
+    image = render_panel(
+        panel, {"cpu_percent": 50}, now=now, history={"cpu_percent": samples}
+    )
+
+    assert image.getpixel((0, 0)) == (0xFF, 0, 0)  # filled track
+    assert image.getpixel((32, 24)) == (0xFF, 0, 0)  # the old plot, not transparent
+    # The old style is a 1 px line directly on the track, with no dark
+    # underlay, and a small newest-point dot.
+    assert image.getpixel((10, 15)) == (255, 255, 255)  # line
+    assert image.getpixel((10, 14)) == (0xFF, 0, 0)  # no underlay above
+    assert image.getpixel((10, 16)) == (0xFF, 0, 0)  # no underlay below
+    assert image.getpixel((63, 15)) == (255, 255, 255)  # newest point
+    assert image.getpixel((62, 14)) == (255, 255, 255)  # dot edge
+    assert image.getpixel((62, 16)) == (255, 255, 255)  # dot edge
+    assert (5, 5, 5) not in [
+        color for _count, color in image.getcolors(maxcolors=1 << 20) or []
+    ]
 
 
 def test_line_widget_skips_gaps_instead_of_drawing_zero() -> None:
